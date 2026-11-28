@@ -357,3 +357,55 @@ func TestPGExemptHashAbsorbsReport(t *testing.T) {
 		t.Fatalf("events %+v, want one absorbed copyright", evs)
 	}
 }
+
+// Every row from before kinds has none, and the public port infers one for
+// callers that send none: their repeat of such a row is still a repeat,
+// silent as before. A kind a caller states is not inferred, and escalates.
+func TestPGPublicRepeatOfLegacyRowIsSilent(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	// As the previous image writes it: no kind, actor or port.
+	e.exec(t, `INSERT INTO abuse (infohash, cause, source) VALUES (?, 0, 0)`, hashA)
+	e.sync(t)
+	e.banned()
+	if _, err := e.pub.Push(context.Background(), &pb.PushRequest{Infohash: hashA, Source: pb.PushRequest_MAIL, Email: reporter}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("public repeat of a legacy row: %v, want AlreadyExists", err)
+	}
+	if n := e.count(t, `SELECT count(*) FROM abuse`); n != 1 {
+		t.Fatalf("%d rows, want the legacy one only", n)
+	}
+	if got := actions(e.journal(t)); !slices.Equal(got, []string{evRepeat}) {
+		t.Fatalf("events %v, want repeat", got)
+	}
+	if mail := e.sink.waitFor(t, 0); len(mail) != 0 {
+		t.Fatalf("%d letters for a repeat", len(mail))
+	}
+	for _, tc := range []struct {
+		g    *GRPC
+		kind pb.Kind
+		rows int
+	}{{e.pub, pb.Kind_KIND_COPYRIGHT, 2}, {e.g, pb.Kind_KIND_CSAM, 3}} {
+		if _, err := tc.g.Push(context.Background(), &pb.PushRequest{Infohash: hashA, Kind: tc.kind}); err != nil {
+			t.Fatalf("%v stated on a legacy row: %v", tc.kind, err)
+		}
+		if n := e.count(t, `SELECT count(*) FROM abuse`); n != tc.rows {
+			t.Fatalf("%v stated: %d rows, want %d", tc.kind, n, tc.rows)
+		}
+	}
+}
+
+// The inferred kind reaches Confirm through the held notice: of a notice
+// naming a legacy hash and a new one, only the new one gets a row.
+func TestPGConfirmedRepeatOfLegacyRowIsSilent(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	e.exec(t, `INSERT INTO abuse (infohash, cause, source) VALUES (?, 0, 0)`, hashA)
+	e.sync(t)
+	if c := confirm(t, e.form, e.held(t, takedown(hashA, hashB))); c.GetStatus() != pb.ConfirmReply_CONFIRMED {
+		t.Fatalf("confirm: %v", c)
+	}
+	if n := e.count(t, `SELECT count(*) FROM abuse`); n != 2 || len(e.rows(t, hashA)) != 1 {
+		t.Fatalf("%d rows, want the legacy one and %s's", n, hashB)
+	}
+	if got := actions(e.journal(t)); !slices.Equal(got, []string{evHeld, evConfirmed, evRepeat, evBan}) {
+		t.Fatalf("events %v, want held, confirmed, repeat, ban", got)
+	}
+}

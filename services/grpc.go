@@ -302,6 +302,7 @@ func (s *GRPC) prepareKind(a *m.Abuse, in *pb.PushRequest, hashes []string) erro
 		log.WithField("notice_id", a.NoticeID).WithField("actor", actor).Warn("admin ban without a kind")
 	}
 	a.Kind, a.RiskClass, a.Actor, a.Port = int(k), class, actor, s.portName()
+	a.KindInferred = !s.admin && in.GetKind() == pb.Kind_KIND_UNSPECIFIED
 	return nil
 }
 
@@ -314,9 +315,9 @@ func inferKind(a *m.Abuse) {
 	}
 	switch pb.PushRequest_Cause(a.Cause) {
 	case pb.PushRequest_ILLEGAL_CONTENT:
-		a.Kind = int(pb.Kind_KIND_COPYRIGHT)
+		a.Kind, a.KindInferred = int(pb.Kind_KIND_COPYRIGHT), true
 	case pb.PushRequest_INTIMATE_IMAGE:
-		a.Kind = int(pb.Kind_KIND_INTIMATE_IMAGE)
+		a.Kind, a.KindInferred = int(pb.Kind_KIND_INTIMATE_IMAGE), true
 	}
 	if a.Port == "" {
 		a.Port = portPublic
