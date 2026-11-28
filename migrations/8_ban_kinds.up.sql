@@ -6,6 +6,15 @@
 -- "unspecified" rather than fail. Its reads list model columns explicitly, so
 -- the extra columns do not disturb it. kind is the proto Kind number (0 =
 -- unspecified); kind_backfilled marks a kind set after the fact on old rows.
+--
+-- ALTER TABLE takes an exclusive lock on abuse: behind a session that holds
+-- any lock on it (one idle in a transaction), it would queue, every read and
+-- write of abuse would queue behind it, and the pod would hang at start. Give
+-- up after 5 s instead, failing the start. The migrator sends this file as one
+-- simple query, which Postgres runs as one implicit transaction, so LOCAL
+-- holds for the whole file and ends with it: the pooled connection keeps its
+-- own lock_timeout.
+SET LOCAL lock_timeout = '5s';
 ALTER TABLE abuse ADD COLUMN kind smallint NOT NULL DEFAULT 0;
 ALTER TABLE abuse ADD COLUMN risk_class text NOT NULL DEFAULT '';
 ALTER TABLE abuse ADD COLUMN actor text NOT NULL DEFAULT '';
