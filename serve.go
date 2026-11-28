@@ -26,6 +26,7 @@ func makeServeCMD() cli.Command {
 func configureServe(c *cli.Command) {
 
 	c.Flags = cs.RegisterProbeFlags(c.Flags)
+	c.Flags = cs.RegisterPromFlags(c.Flags)
 	c.Flags = cs.RegisterPGFlags(c.Flags)
 	c.Flags = cs.RegisterNATSFlags(c.Flags)
 	c.Flags = s.RegisterGRPCFlags(c.Flags)
@@ -102,6 +103,11 @@ func serve(c *cli.Context) error {
 	servables := []cs.Servable{probe, st}
 	for _, g := range servers {
 		servables = append(servables, g)
+	}
+	// Not in the literal: a typed-nil *Prom is not skipped by NewServe.
+	if prom := cs.NewProm(c); prom != nil {
+		servables = append(servables, prom)
+		defer prom.Close()
 	}
 	serve := cs.NewServe(servables...)
 

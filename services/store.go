@@ -140,7 +140,15 @@ func (s *Store) Sync() error {
 	if !at.IsZero() {
 		s.journalSync(blockingKinds(rows), at)
 	}
-	published, cleared, err := s.fanOut(blockingInfohashes(keep), dueInfohashes(rows, time.Now()))
+	due := dueInfohashes(rows, time.Now())
+	setGauges(rows, due)
+	var held int
+	if _, err := db.QueryOne(pg.Scan(&held), `SELECT count(*) FROM unconfirmed_notice WHERE confirmed_at IS NULL AND expires_at > now()`); err != nil {
+		log.WithError(err).Error("failed to count held notices")
+	} else {
+		heldNotices.Set(float64(held))
+	}
+	published, cleared, err := s.fanOut(blockingInfohashes(keep), due)
 	if err != nil {
 		log.WithError(err).Error("failed to fan out bans")
 	}
@@ -158,6 +166,7 @@ func (s *Store) Sync() error {
 // journals expired for each one never confirmed, in one transaction: if the
 // journal fails they stay for the next sync. A failure is logged.
 func (s *Store) dropExpired(db *pg.DB) {
+	var dropped []*m.BanEvent
 	err := db.RunInTransaction(context.Background(), func(tx *pg.Tx) error {
 		var gone []struct {
 			Notice      string
@@ -188,11 +197,14 @@ func (s *Store) dropExpired(db *pg.DB) {
 			}
 			evs = append(evs, ev)
 		}
+		dropped = evs
 		return insertEvents(tx, evs)
 	})
 	if err != nil {
 		log.WithError(err).Error("failed to drop expired unconfirmed notices")
+		return
 	}
+	observe(dropped)
 }
 
 // journalLag is how far before the last read journalSync looks for the events
@@ -263,7 +275,11 @@ func (s *Store) journalChanges(cur map[string]int) error {
 			out = append(out, outsideEvent(evInserted, k, cur[k]))
 		}
 	}
-	return insertEvents(db, out)
+	if err := insertEvents(db, out); err != nil {
+		return err
+	}
+	observe(out)
+	return nil
 }
 
 // outsideEvent journals a hand edit of target (a targetKey). An infohash
@@ -470,8 +486,11 @@ func (s *Store) publish(h string) bool {
 	}
 	log.WithField("infohash", h).Info("published resource.banned")
 	if db := s.p.Get(); db != nil {
-		if err := insertEvents(db, []*m.BanEvent{{Action: evPurgePublished, Infohash: h}}); err != nil {
+		evs := []*m.BanEvent{{Action: evPurgePublished, Infohash: h}}
+		if err := insertEvents(db, evs); err != nil {
 			log.WithError(err).WithField("infohash", h).Error("failed to journal a resource.banned publish")
+		} else {
+			observe(evs)
 		}
 	}
 	return true
@@ -561,15 +580,18 @@ func (s *Store) Exempt(ctx context.Context, h, actor, reason string) (int, error
 	if due > 0 {
 		return 0, ErrPurgeDue
 	}
+	var evs []*m.BanEvent
 	if r.RowsAffected() > 0 {
-		if err := insertEvents(tx, []*m.BanEvent{{Action: evExempt, Infohash: h, Kind: int(kind),
-			Actor: actor, Port: portAdmin, Reason: reason}}); err != nil {
+		evs = []*m.BanEvent{{Action: evExempt, Infohash: h, Kind: int(kind),
+			Actor: actor, Port: portAdmin, Reason: reason}}
+		if err := insertEvents(tx, evs); err != nil {
 			return 0, errors.Wrap(err, "failed to journal")
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	observe(evs)
 	// Also when nothing changed, so a retry repairs a failed reload.
 	_, err = s.reloadCache(db, "")
 	return r.RowsAffected(), errors.Wrap(err, "exempted")
@@ -727,13 +749,15 @@ func (s *Store) Lift(ctx context.Context, t LiftTarget, actor, reason string) (L
 		}
 		slices.SortFunc(r.StillBlockedKinds, func(a, b int) int { return severity(pb.Kind(b)) - severity(pb.Kind(a)) })
 	}
-	if err := insertEvents(tx, []*m.BanEvent{{Action: evLift, Infohash: t.Infohash, Fingerprint: t.Fingerprint,
-		Kind: int(kind), Actor: actor, Port: portAdmin, Reason: reason}}); err != nil {
+	lifted := []*m.BanEvent{{Action: evLift, Infohash: t.Infohash, Fingerprint: t.Fingerprint,
+		Kind: int(kind), Actor: actor, Port: portAdmin, Reason: reason}}
+	if err := insertEvents(tx, lifted); err != nil {
 		return LiftResult{}, errors.Wrap(err, "failed to journal")
 	}
 	if err := tx.Commit(); err != nil {
 		return LiftResult{}, err
 	}
+	observe(lifted)
 	purged, err := s.reloadCache(db, t.Infohash)
 	r.Purged = r.Purged || purged
 	return r, errors.Wrap(err, "lifted")
@@ -887,10 +911,15 @@ func (s *Store) push(ctx context.Context, a *m.Abuse, override bool, pre []*m.Ba
 	evs := pre
 	if exempt && !override {
 		nh.Exempt = true
-		if err := insertEvents(tx, append(evs, banEvent(evAbsorbed, a))); err != nil {
+		evs = append(evs, banEvent(evAbsorbed, a))
+		if err := insertEvents(tx, evs); err != nil {
 			return nh, errors.Wrap(err, "failed to journal")
 		}
-		return nh, errors.Wrap(tx.Commit(), "failed to commit")
+		if err := tx.Commit(); err != nil {
+			return nh, errors.Wrap(err, "failed to commit")
+		}
+		observe(evs)
+		return nh, nil
 	}
 	nh.Overridden = exempt
 	// Deduplicate on the REPORT, not on the payload: an infohash's own key
@@ -944,6 +973,7 @@ func (s *Store) push(ctx context.Context, a *m.Abuse, override bool, pre []*m.Ba
 	if err := tx.Commit(); err != nil {
 		return nh, errors.Wrap(err, "failed to commit")
 	}
+	observe(evs)
 	// Every row of the infohash now blocks, the fingerprints of rows an
 	// override set blocking again included.
 	for _, r := range rows {
@@ -966,9 +996,12 @@ func (s *Store) RecordReport(ctx context.Context, cause, source int, port string
 	if db == nil {
 		return
 	}
-	if err := insertEvents(db.WithContext(ctx), []*m.BanEvent{{Action: evReport, Cause: &cause, Source: &source, Port: port, Hashes: hashes}}); err != nil {
+	evs := []*m.BanEvent{{Action: evReport, Cause: &cause, Source: &source, Port: port, Hashes: hashes}}
+	if err := insertEvents(db.WithContext(ctx), evs); err != nil {
 		log.WithError(err).Error("failed to journal a report")
+		return
 	}
+	observe(evs)
 }
 
 // AddUnconfirmed stores a form notice waiting for its reporter's
@@ -1015,7 +1048,11 @@ func (s *Store) AddUnconfirmed(ctx context.Context, tokenHash []byte, email stri
 	if err := insertEvents(tx, []*m.BanEvent{held}); err != nil {
 		return time.Time{}, err
 	}
-	return expires, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return expires, err
+	}
+	observe([]*m.BanEvent{held})
+	return expires, nil
 }
 
 // DropUnconfirmed deletes the notice stored under tokenHash: its confirmation
