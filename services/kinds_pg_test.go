@@ -409,3 +409,35 @@ func TestPGConfirmedRepeatOfLegacyRowIsSilent(t *testing.T) {
 		t.Fatalf("events %v, want held, confirmed, repeat, ban", got)
 	}
 }
+
+// An inferred kind matches only a row from before kinds (no port, not
+// backfilled) of the same cause: an intimate image reported on a legacy
+// copyright ban, and any report on a kind-less admin ban or one relabelled
+// as unspecified, is stored with its own kind.
+func TestPGInferredKindMatchesOnlyRowsFromBeforeKinds(t *testing.T) {
+	for _, tc := range []struct {
+		name, insert string
+		cause        pb.PushRequest_Cause
+		kind         pb.Kind
+	}{
+		{"another cause", `INSERT INTO abuse (infohash, cause, source) VALUES (?, 0, 0)`,
+			pb.PushRequest_INTIMATE_IMAGE, pb.Kind_KIND_INTIMATE_IMAGE},
+		{"admin ban without kind", `INSERT INTO abuse (infohash, cause, source, port) VALUES (?, 0, 0, 'admin')`,
+			pb.PushRequest_ILLEGAL_CONTENT, pb.Kind_KIND_COPYRIGHT},
+		{"backfilled as unspecified", `INSERT INTO abuse (infohash, cause, source, kind_backfilled) VALUES (?, 0, 0, true)`,
+			pb.PushRequest_ILLEGAL_CONTENT, pb.Kind_KIND_COPYRIGHT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPGEnv(t, "72h")
+			e.exec(t, tc.insert, hashA)
+			e.sync(t)
+			if _, err := e.pub.Push(context.Background(), &pb.PushRequest{Infohash: hashA, Cause: tc.cause, Source: pb.PushRequest_MAIL}); err != nil {
+				t.Fatalf("push: %v, want a row of its own", err)
+			}
+			rows := e.rows(t, hashA)
+			if len(rows) != 2 || rows[1].Kind != int(tc.kind) {
+				t.Fatalf("rows %+v, want the old one and a %v one", rows, tc.kind)
+			}
+		})
+	}
+}

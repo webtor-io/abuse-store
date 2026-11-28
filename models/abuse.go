@@ -53,6 +53,7 @@ type Abuse struct {
 	CreatedAt      time.Time `pg:",default:now()"`
 	// KindInferred: the public port inferred Kind, the caller sent none. Not
 	// a column; it travels in a held notice's JSON to Confirm. Such a report
-	// is a repeat of a row with no kind, as the caller's reports always were.
+	// is a repeat of a row from before kinds of the same cause, as the
+	// caller's reports always were.
 	KindInferred bool `pg:"-"`
 }

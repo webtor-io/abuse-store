@@ -467,7 +467,8 @@ func (s *Store) Check(i string, fingerprint []byte) error {
 // stored). One of an infohash already blocked (Existed) is a Repeat, with no
 // new row, when a row of the hash has its kind and risk class (a report with
 // no kind is never another kind, and a kind the public port inferred matches
-// a row with none) and its fingerprint, if any, is already on one of them; otherwise it is Escalated and gets a row of its own, so the
+// a row from before kinds of the same cause) and its fingerprint, if any, is
+// already on one of them; otherwise it is Escalated and gets a row of its own, so the
 // heavier kind or the new fingerprint is on record and blocks. A
 // fingerprint-only ban (no infohash) dedups the same way among the
 // fingerprint-only rows of its fingerprint.
@@ -558,10 +559,11 @@ func (s *Store) push(ctx context.Context, a *m.Abuse, override bool, pre []*m.Ba
 	}
 	sameKind, knownFP := a.Kind == int(pb.Kind_KIND_UNSPECIFIED), len(a.Fingerprint) == 0
 	for _, r := range rows {
-		// An inferred kind also matches a row with none (every row from before
-		// kinds): the caller's repeats stay repeats.
+		// An inferred kind also matches a row from before kinds (no kind, no
+		// port, not relabelled) of the same cause: the caller's repeats stay
+		// repeats. Not a kind-less admin ban, nor another cause's row.
 		sameKind = sameKind || r.Kind == a.Kind && r.RiskClass == a.RiskClass ||
-			a.KindInferred && r.Kind == int(pb.Kind_KIND_UNSPECIFIED)
+			a.KindInferred && r.Kind == int(pb.Kind_KIND_UNSPECIFIED) && r.Port == "" && !r.KindBackfilled && r.Cause == a.Cause
 		knownFP = knownFP || bytes.Equal(r.Fingerprint, a.Fingerprint)
 	}
 	nh.Repeat = nh.Existed && sameKind && knownFP
