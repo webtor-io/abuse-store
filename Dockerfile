@@ -33,7 +33,7 @@ COPY --from=build /app/migrations /migrations
 COPY --from=deps /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 
 # tell we are exposing our service on port 8080 8081 50051
-EXPOSE 8081 50051
+EXPOSE 8081 8083 50051
 
 # run it!
 CMD ["./server", "serve"]

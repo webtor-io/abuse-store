@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -110,6 +111,7 @@ type GRPC struct {
 	ln          net.Listener
 	store       *Store
 	mailer      *Mailer
+	policy      *Policy
 	mu          sync.Mutex
 	gs          *grpc.Server
 }
@@ -120,6 +122,7 @@ func NewGRPC(c *cli.Context, s *Store, mr *Mailer) *GRPC {
 		port:        c.Int(grpcPortFlag),
 		formConfirm: c.Bool(formConfirmFlag),
 		confirmURL:  c.String(confirmURLFlag),
+		policy:      NewPolicy(c),
 		store:       s,
 		mailer:      mr,
 	}
@@ -134,6 +137,7 @@ func NewAdminGRPC(c *cli.Context, s *Store, mr *Mailer) *GRPC {
 		host:   adminHost,
 		port:   c.Int(adminPortFlag),
 		admin:  true,
+		policy: NewPolicy(c),
 		store:  s,
 		mailer: mr,
 	}
@@ -181,6 +185,13 @@ func (s *GRPC) Push(ctx context.Context, in *pb.PushRequest) (*pb.PushReply, err
 	if bans(in.GetCause()) && infohash == "" && len(in.GetFingerprint()) != fingerprintSize {
 		return nil, status.Error(codes.InvalidArgument, "illegal content report needs an infohash or a content fingerprint")
 	}
+	fingerprint := in.GetFingerprint()
+	if len(fingerprint) != 0 && len(fingerprint) != fingerprintSize {
+		// As Store.Push drops it, but before a held notice is journaled with
+		// it (ban_event refuses it): a malformed digest matches nothing.
+		log.WithField("infohash", infohash).WithField("len", len(fingerprint)).Warn("dropping fingerprint of wrong length")
+		fingerprint = nil
+	}
 
 	email := in.GetEmail()
 	if email != "" {
@@ -203,7 +214,7 @@ func (s *GRPC) Push(ctx context.Context, in *pb.PushRequest) (*pb.PushReply, err
 		Description:  in.GetDescription(),
 		Email:        email,
 		Subject:      subject,
-		Fingerprint:  in.GetFingerprint(),
+		Fingerprint:  fingerprint,
 		Cause:        int(in.GetCause()),
 		Source:       int(in.GetSource()),
 		ReporterName: in.GetReporterName(),
@@ -211,6 +222,10 @@ func (s *GRPC) Push(ctx context.Context, in *pb.PushRequest) (*pb.PushReply, err
 		Authorized:   in.GetAuthorized(),
 	}
 	if !bans(in.GetCause()) {
+		if in.GetKind() != pb.Kind_KIND_UNSPECIFIED || in.GetRiskClass() != "" {
+			return nil, status.Error(codes.InvalidArgument, "a kind is a kind of ban, and this cause bans nothing")
+		}
+		s.store.RecordReport(ctx, a.Cause, a.Source, s.portName(), len(named(hashes)))
 		n := &Notice{Abuse: a}
 		for _, h := range hashes {
 			n.Hashes = append(n.Hashes, NoticeHash{Infohash: h})
@@ -218,25 +233,106 @@ func (s *GRPC) Push(ctx context.Context, in *pb.PushRequest) (*pb.PushReply, err
 		s.notify(n)
 		return &pb.PushReply{}, nil
 	}
+	if err := s.prepareKind(a, in, hashes); err != nil {
+		return nil, err
+	}
 	// Only the public listener has formConfirm (NewGRPC): the automated
 	// intake (MAIL) and the admin port ban as before.
 	if s.formConfirm && in.GetSource() == pb.PushRequest_FORM {
 		return s.askConfirmation(ctx, a, hashes)
 	}
 	// The block is immediate; the purge waits out the delay unless the caller
-	// on the admin port or the server (delay 0) says otherwise. Sync publishes
-	// once it is due.
-	override := in.GetPurgeNow() && s.admin
+	// on the admin port, the kind (CSAM, a risk class) or the server (delay 0)
+	// says otherwise. Sync publishes once it is due.
+	override := in.GetPurgeNow() && s.admin || forcesPurgeNow(pb.Kind(a.Kind))
 	if in.GetPurgeNow() && !s.admin {
 		log.WithField("notice_id", noticeID).WithField("infohash", strings.Join(hashes, ",")).
 			Warn("purge_now ignored on the public port")
 	}
-	n, err := s.ban(ctx, a, hashes, override)
+	n, err := s.ban(ctx, a, hashes, override, nil)
 	if err != nil {
 		return nil, err
 	}
 	s.notify(n)
 	return &pb.PushReply{}, nil
+}
+
+// Ports as the rows and the journal name them.
+const (
+	portPublic = "public"
+	portAdmin  = "admin"
+)
+
+func (s *GRPC) portName() string {
+	if s.admin {
+		return portAdmin
+	}
+	return portPublic
+}
+
+// pol is the configured policy, or the default for a GRPC built without one.
+func (s *GRPC) pol() *Policy {
+	if s.policy == nil {
+		return defaultPolicy()
+	}
+	return s.policy
+}
+
+// prepareKind resolves the ban's kind and risk class (Policy.Resolve) and its
+// actor, and stamps them on a with the port. The public port derives the
+// actor from the source and ignores the caller's: nobody there speaks for
+// the owner or an agent.
+//
+// --require-kind spares one admin call without a kind: purge_now of hashes
+// that all block already, with no fingerprint, which only brings their purge
+// forward (purge_advanced) and stores no row.
+func (s *GRPC) prepareKind(a *m.Abuse, in *pb.PushRequest, hashes []string) error {
+	p := s.pol()
+	advance := s.admin && in.GetKind() == pb.Kind_KIND_UNSPECIFIED && in.GetPurgeNow() && len(a.Fingerprint) == 0 &&
+		!slices.ContainsFunc(hashes, func(h string) bool { return s.store.Check(h, nil) != nil })
+	if advance && p.RequireKind {
+		q := *p
+		q.RequireKind = false
+		p = &q
+	}
+	k, class, err := p.Resolve(in, s.admin)
+	if err != nil {
+		return err
+	}
+	actor := in.GetActor()
+	if !s.admin {
+		actor = ""
+	}
+	if actor, err = p.Actor(actor, s.admin, in.GetSource()); err != nil {
+		return err
+	}
+	if k == pb.Kind_KIND_UNSPECIFIED && !advance {
+		log.WithField("notice_id", a.NoticeID).WithField("actor", actor).Warn("admin ban without a kind")
+	}
+	a.Kind, a.RiskClass, a.Actor, a.Port = int(k), class, actor, s.portName()
+	a.KindInferred = !s.admin && in.GetKind() == pb.Kind_KIND_UNSPECIFIED
+	return nil
+}
+
+// inferKind gives a held form notice from before kinds existed (no Kind, no
+// Port in its JSON) what the public port would give it now: the kind its
+// cause implies, the port, and the actor its source implies.
+func inferKind(a *m.Abuse) {
+	if a.Kind != int(pb.Kind_KIND_UNSPECIFIED) || a.Port == portAdmin {
+		return
+	}
+	switch pb.PushRequest_Cause(a.Cause) {
+	case pb.PushRequest_ILLEGAL_CONTENT:
+		a.Kind, a.KindInferred = int(pb.Kind_KIND_COPYRIGHT), true
+	case pb.PushRequest_INTIMATE_IMAGE:
+		a.Kind, a.KindInferred = int(pb.Kind_KIND_INTIMATE_IMAGE), true
+	}
+	if a.Port == "" {
+		a.Port = portPublic
+	}
+	if a.Actor == "" {
+		a.Actor, _ = defaultPolicy().Actor("", false, pb.PushRequest_Source(a.Source))
+	}
 }
 
 // bans reports whether a notice of cause c blocks what it names. The others
@@ -247,8 +343,9 @@ func bans(c pb.PushRequest_Cause) bool {
 }
 
 // ban stores a banning notice, hash by hash, and returns it for the letters;
-// AlreadyExists when it changed nothing.
-func (s *GRPC) ban(ctx context.Context, a *m.Abuse, hashes []string, override bool) (*Notice, error) {
+// AlreadyExists when it changed nothing. pre is journaled with the first
+// hash, in its transaction.
+func (s *GRPC) ban(ctx context.Context, a *m.Abuse, hashes []string, override bool, pre []*m.BanEvent) (*Notice, error) {
 	n := &Notice{Abuse: a}
 	n.PurgeNow = override || s.store.pd <= 0
 	a.PurgeAfter = time.Now()
@@ -256,17 +353,11 @@ func (s *GRPC) ban(ctx context.Context, a *m.Abuse, hashes []string, override bo
 		a.PurgeAfter = a.PurgeAfter.Add(s.store.pd)
 	}
 	for i, h := range hashes {
-		row := *a
-		row.Infohash = h
-		if i > 0 {
-			// The fingerprint is the primary torrent's payload, not the
-			// extras'.
-			row.Fingerprint = nil
-		}
-		nh, err := s.store.Push(ctx, &row, override)
+		nh, err := s.store.push(ctx, hashRow(a, i, h), override, pre)
 		if err != nil {
 			return nil, err
 		}
+		pre = nil
 		if nh.Exempt {
 			log.WithField("infohash", h).Info("report for exempt infohash not added to stoplist")
 		} else if n.PurgeNow {
@@ -277,12 +368,23 @@ func (s *GRPC) ban(ctx context.Context, a *m.Abuse, hashes []string, override bo
 		}
 		n.Hashes = append(n.Hashes, nh)
 	}
-	// Silent only when nothing changed: every hash already blocked (an exempt
-	// or overridden one was not) and no purge brought forward.
-	if !slices.ContainsFunc(n.Hashes, func(h NoticeHash) bool { return !h.Existed || h.Advanced }) {
+	// Silent only when nothing changed: every hash a Repeat (an exempt,
+	// overridden or escalated one was not) and no purge brought forward.
+	if !slices.ContainsFunc(n.Hashes, func(h NoticeHash) bool { return !h.Repeat || h.Advanced }) {
 		return nil, status.Errorf(codes.AlreadyExists, "abuse notice with infoHash=%v already exists", strings.Join(hashes, ","))
 	}
 	return n, nil
+}
+
+// hashRow is a's row for hashes[i] = h. The fingerprint is the primary
+// torrent's payload, not the extras'.
+func hashRow(a *m.Abuse, i int, h string) *m.Abuse {
+	row := *a
+	row.Infohash = h
+	if i > 0 {
+		row.Fingerprint = nil
+	}
+	return &row
 }
 
 // pendingNotice is what an unconfirmed notice keeps for Confirm to replay
@@ -306,9 +408,20 @@ func (s *GRPC) askConfirmation(ctx context.Context, a *m.Abuse, hashes []string)
 	if a.Cause == int(pb.PushRequest_ILLEGAL_CONTENT) && (strings.TrimSpace(a.ReporterName) == "" || !a.GoodFaith || !a.Authorized) {
 		return nil, status.Error(codes.InvalidArgument, "a takedown notice needs the reporter's name and both statements")
 	}
-	// Nothing to confirm when every hash already blocks: AlreadyExists and no
-	// letter, as without the flag.
-	if !slices.ContainsFunc(hashes, func(h string) bool { return h == "" || s.store.Check(h, nil) != nil }) {
+	// Nothing to confirm when Push would store nothing for any hash, by its
+	// own repeat rule: AlreadyExists and no letter, as without the flag.
+	// Another kind or a new fingerprint on a blocked hash is held as usual.
+	repeat := true
+	for i, h := range hashes {
+		r, err := s.store.Repeats(ctx, hashRow(a, i, h))
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if repeat = r; !repeat {
+			break
+		}
+	}
+	if repeat {
 		return nil, status.Errorf(codes.AlreadyExists, "abuse notice with infoHash=%v already exists", strings.Join(hashes, ","))
 	}
 	// The notice id goes into the confirmation letter's subject, which must
@@ -325,7 +438,7 @@ func (s *GRPC) askConfirmation(ctx context.Context, a *m.Abuse, hashes []string)
 	tok := make([]byte, tokenSize)
 	_, _ = rand.Read(tok) // never fails (crypto/rand, Go 1.24+)
 	th := sha256.Sum256(tok)
-	expires, err := s.store.AddUnconfirmed(ctx, th[:], a.Email, notice)
+	expires, err := s.store.AddUnconfirmed(ctx, th[:], a.Email, notice, noticeEvent(evHeld, a, hashes))
 	if errors.Is(err, ErrTooManyNotices) {
 		return nil, status.Error(codes.ResourceExhausted, err.Error())
 	} else if err != nil {
@@ -334,8 +447,7 @@ func (s *GRPC) askConfirmation(ctx context.Context, a *m.Abuse, hashes []string)
 	link := s.confirmURL + "?t=" + base64.RawURLEncoding.EncodeToString(tok)
 	// Sent before replying, unlike the other letters: without it the notice
 	// can never be confirmed, and the reporter is told to look for it.
-	named := slices.DeleteFunc(slices.Clone(hashes), func(h string) bool { return h == "" })
-	if err := s.mailer.SendConfirmEmail(a.Email, a.NoticeID, link, named, expires); err != nil {
+	if err := s.mailer.SendConfirmEmail(a.Email, a.NoticeID, link, named(hashes), expires); err != nil {
 		log.WithError(err).WithField("notice_id", a.NoticeID).Error("failed to send confirmation email")
 		if err := s.store.DropUnconfirmed(th[:]); err != nil {
 			log.WithError(err).WithField("notice_id", a.NoticeID).Error("failed to drop unconfirmed notice")
@@ -364,8 +476,11 @@ func (s *GRPC) Confirm(ctx context.Context, in *pb.ConfirmRequest) (*pb.ConfirmR
 		if err := json.Unmarshal(notice, &p); err != nil {
 			return err
 		}
+		// The kind, actor and port are the public port's, stored when it was
+		// held, whichever listener confirms it.
+		inferKind(p.Abuse)
 		var berr error
-		if n, berr = s.ban(ctx, p.Abuse, p.Hashes, false); status.Code(berr) == codes.AlreadyExists {
+		if n, berr = s.ban(ctx, p.Abuse, p.Hashes, false, []*m.BanEvent{noticeEvent(evConfirmed, p.Abuse, p.Hashes)}); status.Code(berr) == codes.AlreadyExists {
 			return nil
 		}
 		return berr
@@ -386,7 +501,7 @@ func (s *GRPC) Confirm(ctx context.Context, in *pb.ConfirmRequest) (*pb.ConfirmR
 		s.notify(n)
 	}
 	log.WithField("notice_id", p.Abuse.NoticeID).Info("notice confirmed")
-	return &pb.ConfirmReply{Status: pb.ConfirmReply_CONFIRMED, Hashes: int32(len(slices.DeleteFunc(p.Hashes, func(h string) bool { return h == "" })))}, nil
+	return &pb.ConfirmReply{Status: pb.ConfirmReply_CONFIRMED, Hashes: int32(len(named(p.Hashes)))}, nil
 }
 
 // noticeInfohashes normalizes and validates the primary infohash and the
@@ -417,10 +532,12 @@ func oneLine(v string) string {
 }
 
 // notify mails the reporter (when they left an address; never for a CSAM
-// report) and support, once per notice whatever the number of infohashes.
+// report, nor for a kind the public port does not take: those are the
+// owner's and the agents' bans, with no reporter outside to tell) and
+// support, once per notice whatever the number of infohashes.
 // Best effort: failures are logged and never fail the RPC.
 func (s *GRPC) notify(n *Notice) {
-	if n.Abuse.Email != "" && n.Abuse.Cause != int(pb.PushRequest_CSAM_REPORT) {
+	if n.Abuse.Email != "" && n.Abuse.Cause != int(pb.PushRequest_CSAM_REPORT) && publicKind(pb.Kind(n.Abuse.Kind)) {
 		go func() {
 			if err := s.mailer.SendUserEmail(n); err != nil {
 				log.WithError(err).Error("failed to send user email")
@@ -449,8 +566,9 @@ func (s *GRPC) Check(_ context.Context, in *pb.CheckRequest) (*pb.CheckReply, er
 }
 
 // Exempt lifts a ban still in its review window (Store.Exempt), on the admin
-// port only: the public one answers Unimplemented. An immediate purge or a
-// purge already due is FailedPrecondition, and is exempted by hand. Every
+// port only: the public one answers Unimplemented. A CSAM or risk-class ban
+// is FailedPrecondition, to be lifted instead; an immediate purge or a purge
+// already due is FailedPrecondition, and is exempted by hand. Every
 // exemption is mailed to support with its reason.
 func (s *GRPC) Exempt(ctx context.Context, in *pb.ExemptRequest) (*pb.ExemptReply, error) {
 	if !s.admin {
@@ -460,13 +578,18 @@ func (s *GRPC) Exempt(ctx context.Context, in *pb.ExemptRequest) (*pb.ExemptRepl
 	if !infohashRe.MatchString(h) {
 		return nil, status.Error(codes.InvalidArgument, "wrong infohash")
 	}
-	l := log.WithField("infohash", h).WithField("reason", in.GetReason())
-	n, err := s.store.Exempt(ctx, h)
+	actor, err := s.pol().Actor(in.GetActor(), true, 0)
+	if err != nil {
+		return nil, err
+	}
+	reason := oneLine(in.GetReason())
+	l := log.WithField("infohash", h).WithField("reason", reason).WithField("actor", actor)
+	n, err := s.store.Exempt(ctx, h, actor, reason)
 	// Rows changed means the UPDATE committed: support hears of it even when
 	// the cache reload after it failed and the call returns that error.
 	if n > 0 {
 		go func() {
-			if err := s.mailer.SendExemptEmail(h, oneLine(in.GetReason()), n); err != nil {
+			if err := s.mailer.SendExemptEmail(h, reason, n); err != nil {
 				log.WithError(err).Error("failed to send exempt email")
 			}
 		}()
@@ -474,6 +597,9 @@ func (s *GRPC) Exempt(ctx context.Context, in *pb.ExemptRequest) (*pb.ExemptRepl
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return nil, status.Errorf(codes.NotFound, "no abuse rows for infohash=%v", h)
+	case errors.Is(err, ErrNotExemptable):
+		l.Warn("exempt refused: a CSAM or risk-class ban")
+		return nil, status.Errorf(codes.FailedPrecondition, "infohash=%v has a CSAM or risk-class ban, which is never exempted; lift it instead", h)
 	case errors.Is(err, ErrPurgeDue):
 		l.Warn("exempt refused: not in the review window")
 		return nil, status.Errorf(codes.FailedPrecondition, "infohash=%v is not in its review window (immediate purge, row from before the delay, or purge due); exempt it in the database by hand", h)
@@ -483,6 +609,68 @@ func (s *GRPC) Exempt(ctx context.Context, in *pb.ExemptRequest) (*pb.ExemptRepl
 	}
 	l.WithField("rows", n).Info("infohash exempted")
 	return &pb.ExemptReply{Rows: int32(n)}, nil
+}
+
+// Lift removes a ban outright (Store.Lift), on the admin port only: the
+// public one answers Unimplemented. It names exactly one target, an infohash
+// or the fingerprint of a fingerprint-only ban, and a reason; an exempt
+// infohash is FailedPrecondition. Every lift is mailed to support, with what
+// still blocks the payload, or that it could not be looked up.
+func (s *GRPC) Lift(ctx context.Context, in *pb.LiftRequest) (*pb.LiftReply, error) {
+	if !s.admin {
+		return s.UnimplementedAbuseStoreServer.Lift(ctx, in)
+	}
+	h, fp := normalizeInfohash(in.GetInfohash()), in.GetFingerprint()
+	if (h == "") == (len(fp) == 0) {
+		return nil, status.Error(codes.InvalidArgument, "name exactly one of infohash and fingerprint")
+	}
+	target := h
+	switch {
+	case h != "" && !infohashRe.MatchString(h):
+		return nil, status.Error(codes.InvalidArgument, "wrong infohash")
+	case h == "" && len(fp) != fingerprintSize:
+		return nil, status.Error(codes.InvalidArgument, "wrong fingerprint")
+	case h == "":
+		target = "fp:" + hex.EncodeToString(fp)
+	}
+	reason := strings.TrimSpace(oneLine(in.GetReason()))
+	if reason == "" {
+		return nil, status.Error(codes.InvalidArgument, "a lift needs a reason")
+	}
+	actor, err := s.pol().Actor(in.GetActor(), true, 0)
+	if err != nil {
+		return nil, err
+	}
+	l := log.WithField("target", target).WithField("reason", reason).WithField("actor", actor)
+	r, err := s.store.Lift(ctx, LiftTarget{Infohash: h, Fingerprint: fp}, actor, reason)
+	// Rows means the delete committed, as with Exempt.
+	if r.Rows > 0 {
+		go func() {
+			if err := s.mailer.SendLiftEmail(target, actor, reason, r); err != nil {
+				log.WithError(err).Error("failed to send lift email")
+			}
+		}()
+	}
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return nil, status.Errorf(codes.NotFound, "no abuse rows for %v", target)
+	case errors.Is(err, ErrLiftExempt):
+		l.Warn("lift refused: the infohash is exempt")
+		return nil, status.Errorf(codes.FailedPrecondition, "%v is exempt (an owner decision) and blocks nothing; nothing was lifted", target)
+	case errors.Is(err, ErrLiftRaced):
+		l.Warn("lift refused: a ban landed meanwhile")
+		return nil, status.Errorf(codes.Aborted, "a ban of %v landed while lifting it; nothing was lifted, look again and retry", target)
+	case err != nil:
+		l.WithError(err).Error("failed to lift")
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	l.WithField("rows", r.Rows).WithField("still_blocked_rows", r.StillBlockedRows).WithField("payload_known", r.PayloadKnown).
+		WithField("purged", r.Purged).Info("ban lifted")
+	reply := &pb.LiftReply{Rows: int32(r.Rows), StillBlockedRows: int32(r.StillBlockedRows), Purged: r.Purged, PayloadKnown: r.PayloadKnown}
+	for _, k := range r.StillBlockedKinds {
+		reply.StillBlockedKinds = append(reply.StillBlockedKinds, pb.Kind(k))
+	}
+	return reply, nil
 }
 
 // Close drains in-flight RPCs before returning.

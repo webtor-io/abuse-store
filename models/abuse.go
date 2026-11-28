@@ -38,8 +38,22 @@ type Abuse struct {
 	PurgeAfter time.Time `pg:"purge_after"`
 	// The reporter's name and the two statements of a takedown notice, for
 	// audit (migrations/7). Empty and false on rows from before them.
-	ReporterName string    `pg:"reporter_name"`
-	GoodFaith    bool      `pg:"good_faith,use_zero"`
-	Authorized   bool      `pg:"authorized,use_zero"`
-	CreatedAt    time.Time `pg:",default:now()"`
+	ReporterName string `pg:"reporter_name"`
+	GoodFaith    bool   `pg:"good_faith,use_zero"`
+	Authorized   bool   `pg:"authorized,use_zero"`
+	// What kind of ban this is (the proto Kind number), the risk class for
+	// KIND_RISK_CLASS, who asked and through which port ("", "public",
+	// "admin") (migrations/8). Empty on rows from before them; KindBackfilled
+	// marks a kind set after the fact.
+	Kind           int       `pg:"kind,use_zero"`
+	RiskClass      string    `pg:"risk_class,use_zero"`
+	Actor          string    `pg:"actor,use_zero"`
+	Port           string    `pg:"port,use_zero"`
+	KindBackfilled bool      `pg:"kind_backfilled,use_zero"`
+	CreatedAt      time.Time `pg:",default:now()"`
+	// KindInferred: the public port inferred Kind, the caller sent none. Not
+	// a column; it travels in a held notice's JSON to Confirm. Such a report
+	// is a repeat of a row from before kinds of the same cause, as the
+	// caller's reports always were.
+	KindInferred bool `pg:"-"`
 }

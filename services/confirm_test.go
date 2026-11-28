@@ -472,6 +472,49 @@ func TestPGFormNoticeOfBlockedHashes(t *testing.T) {
 	e.held(t, takedown(hashA, hashB))
 }
 
+// The form's shortcut is Push's repeat rule, not "the cache has it": another
+// kind on a blocked hash is held like a new hash and stored under its kind
+// once confirmed, while a repeat of a row from before kinds stays
+// AlreadyExists and silent.
+func TestPGFormNoticeOfAnotherKindIsHeld(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	if _, err := e.pub.Push(context.Background(), &pb.PushRequest{Infohash: hashA, Source: pb.PushRequest_MAIL}); err != nil {
+		t.Fatal(err)
+	}
+	e.sink.waitFor(t, 1)
+	e.sink.reset()
+	tok := e.held(t, &pb.PushRequest{Infohash: hashA, Source: pb.PushRequest_FORM, Cause: pb.PushRequest_INTIMATE_IMAGE, Email: reporter})
+	if c := confirm(t, e.form, tok); c.GetStatus() != pb.ConfirmReply_CONFIRMED {
+		t.Fatalf("confirm: %v", c)
+	}
+	if rows := e.rows(t, hashA); len(rows) != 2 || rows[1].Kind != int(pb.Kind_KIND_INTIMATE_IMAGE) {
+		t.Fatalf("rows %+v, want the copyright one and an intimate image one", rows)
+	}
+	e.sink.waitFor(t, 2)
+	e.sink.reset()
+
+	e.exec(t, `INSERT INTO abuse (infohash, cause, source) VALUES (?, 0, 0)`, hashB)
+	e.sync(t)
+	if _, err := e.form.Push(context.Background(), takedown(hashB)); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("form repeat of a legacy row: %v, want AlreadyExists", err)
+	}
+	if mail := e.sink.waitFor(t, 0); len(mail) != 0 || e.count(t, `SELECT count(*) FROM unconfirmed_notice`) != 1 {
+		t.Fatalf("held or mailed: %d letters", len(mail))
+	}
+}
+
+// A fingerprint of the wrong length is dropped as Push drops it, before the
+// notice is held: the journal would refuse it.
+func TestPGFormNoticeDropsAMalformedFingerprint(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	in := takedown(hashA)
+	in.Fingerprint = make([]byte, fingerprintSize-1)
+	e.held(t, in)
+	if ev := e.lastEvent(t, evHeld); ev.Fingerprint != nil {
+		t.Fatalf("held with fingerprint %x", ev.Fingerprint)
+	}
+}
+
 // A confirmation letter that cannot be sent fails the push and frees the
 // address's slot: the notice could never be confirmed.
 func TestPGConfirmationLetterFailureFreesTheSlot(t *testing.T) {

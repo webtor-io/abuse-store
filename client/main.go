@@ -117,6 +117,18 @@ func newApp() *cli.App {
 					Name:  "authorized",
 					Usage: "The reporter states they own the work or are authorized to act for its owner",
 				},
+				cli.StringFlag{
+					Name:  "kind",
+					Usage: "Ban kind: csam, risk_class, copyright, intimate_image, malware or other (empty: the server decides from --cause)",
+				},
+				cli.StringFlag{
+					Name:  "risk-class",
+					Usage: "Risk class name, with --kind risk_class (normalized by the server)",
+				},
+				cli.StringFlag{
+					Name:  "actor",
+					Usage: "Who decided, for the journal (empty by default)",
+				},
 			},
 			Action: func(c *cli.Context) error {
 				addr := fmt.Sprintf("%s:%d", c.GlobalString("host"), c.GlobalInt("port"))
@@ -129,16 +141,16 @@ func newApp() *cli.App {
 
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				defer cancel()
-				var fp []byte
-				if h := strings.TrimSpace(c.String("fingerprint")); h != "" {
-					d, derr := hex.DecodeString(h)
-					if derr != nil {
-						return fmt.Errorf("fingerprint %q is not hex: %w", h, derr)
+				fp, err := parseFingerprint(c.String("fingerprint"))
+				if err != nil {
+					return err
+				}
+				var kind int32
+				if k := c.String("kind"); k != "" {
+					var ok bool
+					if kind, ok = pb.Kind_value["KIND_"+strings.ToUpper(k)]; !ok {
+						return fmt.Errorf("kind %q is not csam, risk_class, copyright, intimate_image, malware or other", k)
 					}
-					if len(d) != sha256.Size {
-						return fmt.Errorf("fingerprint %q is %d bytes, want %d", h, len(d), sha256.Size)
-					}
-					fp = d
 				}
 				source, ok := pb.PushRequest_Source_value[strings.ToUpper(c.String("source"))]
 				if !ok {
@@ -178,6 +190,9 @@ func newApp() *cli.App {
 					ReporterName:    c.String("reporter-name"),
 					GoodFaith:       c.Bool("good-faith"),
 					Authorized:      c.Bool("authorized"),
+					Kind:            pb.Kind(kind),
+					RiskClass:       c.String("risk-class"),
+					Actor:           c.String("actor"),
 				})
 				if err != nil {
 					return err
@@ -277,6 +292,10 @@ func newApp() *cli.App {
 					Name:  "reason",
 					Usage: "why, for the server log and the letter to support",
 				},
+				cli.StringFlag{
+					Name:  "actor",
+					Usage: "Who decided, for the journal (empty by default)",
+				},
 			},
 			Action: func(c *cli.Context) error {
 				addr := fmt.Sprintf("%s:%d", c.GlobalString("host"), c.GlobalInt("port"))
@@ -292,6 +311,7 @@ func newApp() *cli.App {
 				r, err := cl.Exempt(ctx, &pb.ExemptRequest{
 					Infohash: c.String("infohash"),
 					Reason:   c.String("reason"),
+					Actor:    c.String("actor"),
 				})
 				if err != nil {
 					return err
@@ -301,6 +321,85 @@ func newApp() *cli.App {
 				return nil
 			},
 		},
+		{
+			Name:  "lift",
+			Usage: "removes a ban of any kind outright, by infohash or by fingerprint; prints rows, what still blocks the content and whether the data was purged. Admin port only (-P 50052 through a port-forward to the pod)",
+			Flags: []cli.Flag{
+				cli.StringFlag{
+					Name:  "infohash, hash, ha",
+					Usage: "info hash of the torrent (this or --fingerprint)",
+				},
+				cli.StringFlag{
+					Name:  "fingerprint, fp",
+					Usage: "hex content fingerprint of fingerprint-only rows (this or --infohash)",
+				},
+				cli.StringFlag{
+					Name:  "reason",
+					Usage: "why (required by the server), for the journal and the letter to support",
+				},
+				cli.StringFlag{
+					Name:  "actor",
+					Usage: "Who decided, for the journal (empty by default)",
+				},
+			},
+			Action: func(c *cli.Context) error {
+				fp, err := parseFingerprint(c.String("fingerprint"))
+				if err != nil {
+					return err
+				}
+				if (c.String("infohash") == "") == (fp == nil) {
+					return fmt.Errorf("exactly one of --infohash and --fingerprint is required")
+				}
+				addr := fmt.Sprintf("%s:%d", c.GlobalString("host"), c.GlobalInt("port"))
+				conn, err := grpc.Dial(addr, grpc.WithInsecure())
+				if err != nil {
+					return err
+				}
+				defer conn.Close()
+				cl := pb.NewAbuseStoreClient(conn)
+
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				r, err := cl.Lift(ctx, &pb.LiftRequest{
+					Infohash:    c.String("infohash"),
+					Fingerprint: fp,
+					Reason:      c.String("reason"),
+					Actor:       c.String("actor"),
+				})
+				if err != nil {
+					return err
+				}
+				fmt.Println(formatLift(r))
+
+				return nil
+			},
+		},
 	}
 	return app
+}
+
+// formatLift is the line scripts read after a lift.
+func formatLift(r *pb.LiftReply) string {
+	kinds := make([]string, 0, len(r.GetStillBlockedKinds()))
+	for _, k := range r.GetStillBlockedKinds() {
+		kinds = append(kinds, strings.TrimPrefix(k.String(), "KIND_"))
+	}
+	return fmt.Sprintf("rows=%d still_blocked_rows=%d still_blocked_kinds=%s purged=%t payload_known=%t",
+		r.GetRows(), r.GetStillBlockedRows(), strings.Join(kinds, ","), r.GetPurged(), r.GetPayloadKnown())
+}
+
+// parseFingerprint decodes a hex sha256; empty input is nil.
+func parseFingerprint(s string) ([]byte, error) {
+	h := strings.TrimSpace(s)
+	if h == "" {
+		return nil, nil
+	}
+	d, err := hex.DecodeString(h)
+	if err != nil {
+		return nil, fmt.Errorf("fingerprint %q is not hex: %w", h, err)
+	}
+	if len(d) != sha256.Size {
+		return nil, fmt.Errorf("fingerprint %q is %d bytes, want %d", h, len(d), sha256.Size)
+	}
+	return d, nil
 }

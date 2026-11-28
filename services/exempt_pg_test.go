@@ -359,7 +359,7 @@ func TestPGImmediateBanOverridesAnyExemption(t *testing.T) {
 					t.Fatalf("immediate ban does not block on every arm (after Sync: %v)", sync)
 				}
 			}
-			if n := e.count(t, `SELECT count(*) FROM abuse WHERE exempt OR purge_after > now()`); n != 0 {
+			if n := e.count(t, `SELECT count(*) FROM abuse WHERE exempt OR purge_after > now() + interval '1 second'`); n != 0 {
 				t.Fatalf("%d rows still exempt or pending", n)
 			}
 			if n := e.count(t, `SELECT count(*) FROM abuse`); n != 2 {

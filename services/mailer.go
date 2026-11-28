@@ -34,6 +34,11 @@ func causeName(c int) string {
 	return pb.PushRequest_Cause_name[int32(c)]
 }
 
+// shortKind is a kind as the letters name it: COPYRIGHT, CSAM, ...
+func shortKind(k int) string {
+	return strings.TrimPrefix(pb.Kind(k).String(), "KIND_")
+}
+
 var (
 	//go:embed templates/user.go.tpl
 	userTemplateSrc string
@@ -46,6 +51,7 @@ var (
 	}).Parse(userTemplateSrc))
 	supportTemplate = template.Must(template.New("support").Funcs(template.FuncMap{
 		"CauseName": causeName,
+		"KindName":  shortKind,
 		"IsIllegal": isIllegal,
 	}).Parse(supportTemplateSrc))
 )
@@ -95,6 +101,8 @@ type NoticeHash struct {
 	Infohash   string
 	Exempt     bool // reviewed and exempt: not stored, never purged
 	Existed    bool // already in the stoplist before this notice
+	Repeat     bool // already in the stoplist with this kind and fingerprint: no row stored
+	Escalated  bool // already in the stoplist, stored again for a new kind or fingerprint
 	Advanced   bool // purge_now replaced a purge an earlier notice scheduled
 	Overridden bool // purge_now cleared its exemption: blocked and purged
 }
@@ -111,7 +119,10 @@ func (n *Notice) AllExempt() bool {
 	return !slices.ContainsFunc(n.Hashes, func(h NoticeHash) bool { return !h.Exempt })
 }
 
-// Added reports whether the notice put a new row in, i.e. scheduled a purge.
+// Added reports whether the notice banned a hash not blocked before, i.e.
+// scheduled its purge. An escalated hash got a row too, but its earlier ban
+// keeps the schedule, and an exempt UPDATE of it would shadow that ban as well
+// (a CSAM one included).
 func (n *Notice) Added() bool {
 	return slices.ContainsFunc(n.Hashes, func(h NoticeHash) bool { return !h.Exempt && !h.Existed })
 }
@@ -188,6 +199,40 @@ func (s *Mailer) SendExemptEmail(h, reason string, rows int) error {
 		return errors.Wrap(err, "failed to send exempt notification")
 	}
 	log.Infof("exempt notification sent to=%v", s.support)
+	return nil
+}
+
+// SendLiftEmail tells support that target (an infohash, or fp:<hex>) was
+// lifted through the admin port: how many rows went, whether its payload
+// still blocks through other bans and of what kinds (or that the rows had no
+// fingerprint to look that up by), and whether its data was already purged.
+func (s *Mailer) SendLiftEmail(target, actor, reason string, r LiftResult) error {
+	if actor == "" {
+		actor = "not stated"
+	}
+	still := "no: no other ban has its fingerprint"
+	switch {
+	case !r.PayloadKnown:
+		still = "unknown: the removed rows carry no fingerprint, so other bans of the same content cannot be looked up here"
+	case r.StillBlockedRows > 0:
+		var kinds []string
+		for _, k := range r.StillBlockedKinds {
+			kinds = append(kinds, shortKind(k))
+		}
+		still = fmt.Sprintf("yes, %d row(s) of other bans (%s). They are other reports of the same content and were left alone; lift each to unblock it",
+			r.StillBlockedRows, strings.Join(kinds, ", "))
+	}
+	purge := "not sent by this service"
+	if r.Purged {
+		purge = "already sent (resource.banned); lifting does not bring the data back"
+	}
+	body := fmt.Sprintf("Lifted through the admin port: %s\nRows removed: %d\nActor: %s\nReason: %s\n\n"+
+		"Still blocked by its fingerprint: %s.\nData purge: %s.\n",
+		target, r.Rows, actor, reason, still, purge)
+	if err := s.smtp.Send(s.sender, s.support, "", fmt.Sprintf("[lift] %s — %s", target, reason), body); err != nil {
+		return errors.Wrap(err, "failed to send lift notification")
+	}
+	log.Infof("lift notification sent to=%v", s.support)
 	return nil
 }
 
