@@ -200,3 +200,18 @@ func TestExemptActor(t *testing.T) {
 		t.Fatalf("got %v", r.gotExempt)
 	}
 }
+
+func TestFormatLift(t *testing.T) {
+	for _, c := range []struct {
+		in   *pb.LiftReply
+		want string
+	}{
+		{&pb.LiftReply{Rows: 1, StillBlockedRows: 2, StillBlockedKinds: []pb.Kind{pb.Kind_KIND_CSAM, pb.Kind_KIND_COPYRIGHT}, Purged: true, PayloadKnown: true},
+			"rows=1 still_blocked_rows=2 still_blocked_kinds=CSAM,COPYRIGHT purged=true payload_known=true"},
+		{&pb.LiftReply{}, "rows=0 still_blocked_rows=0 still_blocked_kinds= purged=false payload_known=false"},
+	} {
+		if got := formatLift(c.in); got != c.want {
+			t.Errorf("got  %q\nwant %q", got, c.want)
+		}
+	}
+}

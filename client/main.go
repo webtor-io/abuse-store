@@ -369,18 +369,23 @@ func newApp() *cli.App {
 				if err != nil {
 					return err
 				}
-				kinds := make([]string, 0, len(r.GetStillBlockedKinds()))
-				for _, k := range r.GetStillBlockedKinds() {
-					kinds = append(kinds, strings.TrimPrefix(k.String(), "KIND_"))
-				}
-				fmt.Printf("rows=%d still_blocked_rows=%d still_blocked_kinds=%s purged=%t payload_known=%t\n",
-					r.GetRows(), r.GetStillBlockedRows(), strings.Join(kinds, ","), r.GetPurged(), r.GetPayloadKnown())
+				fmt.Println(formatLift(r))
 
 				return nil
 			},
 		},
 	}
 	return app
+}
+
+// formatLift is the line scripts read after a lift.
+func formatLift(r *pb.LiftReply) string {
+	kinds := make([]string, 0, len(r.GetStillBlockedKinds()))
+	for _, k := range r.GetStillBlockedKinds() {
+		kinds = append(kinds, strings.TrimPrefix(k.String(), "KIND_"))
+	}
+	return fmt.Sprintf("rows=%d still_blocked_rows=%d still_blocked_kinds=%s purged=%t payload_known=%t",
+		r.GetRows(), r.GetStillBlockedRows(), strings.Join(kinds, ","), r.GetPurged(), r.GetPayloadKnown())
 }
 
 // parseFingerprint decodes a hex sha256; empty input is nil.
