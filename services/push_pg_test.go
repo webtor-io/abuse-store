@@ -84,7 +84,7 @@ func newPGEnv(t *testing.T, purgeDelay string) *pgEnv {
 	if err := cs.NewPGMigration(pg).Run(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pg.Get().Exec(`TRUNCATE abuse, banned_published, unconfirmed_notice`); err != nil {
+	if _, err := pg.Get().Exec(`TRUNCATE abuse, banned_published, unconfirmed_notice, ban_event`); err != nil {
 		t.Fatal(err)
 	}
 
