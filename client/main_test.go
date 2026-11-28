@@ -20,6 +20,8 @@ type recorder struct {
 	gotExempt  *pb.ExemptRequest
 	exemptErr  error
 	gotConfirm *pb.ConfirmRequest
+	gotLift    *pb.LiftRequest
+	liftReply  *pb.LiftReply
 }
 
 func (r *recorder) Confirm(_ context.Context, in *pb.ConfirmRequest) (*pb.ConfirmReply, error) {
@@ -129,5 +131,72 @@ func TestConfirmSendsTheToken(t *testing.T) {
 	}
 	if want := (&pb.ConfirmRequest{Token: "tok"}); !proto.Equal(r.gotConfirm, want) {
 		t.Fatalf("got  %v\nwant %v", r.gotConfirm, want)
+	}
+}
+
+func (r *recorder) Lift(_ context.Context, in *pb.LiftRequest) (*pb.LiftReply, error) {
+	r.gotLift = in
+	if r.liftReply != nil {
+		return r.liftReply, nil
+	}
+	return &pb.LiftReply{}, nil
+}
+
+func TestPushKindFlags(t *testing.T) {
+	r, port := serveRecorder(t)
+	const a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	err := newApp().Run([]string{"cli", "-H", "127.0.0.1", "-P", port, "push", "--hash", a,
+		"--kind", "risk_class", "--risk-class", "junior-idol", "--actor", "content-agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &pb.PushRequest{Infohash: a, Kind: pb.Kind_KIND_RISK_CLASS, RiskClass: "junior-idol", Actor: "content-agent",
+		Source: pb.PushRequest_FORM, Cause: pb.PushRequest_ILLEGAL_CONTENT}
+	if !proto.Equal(r.got, want) {
+		t.Fatalf("got  %v\nwant %v", r.got, want)
+	}
+}
+
+func TestPushUnknownKind(t *testing.T) {
+	r, port := serveRecorder(t)
+	err := newApp().Run([]string{"cli", "-H", "127.0.0.1", "-P", port, "push", "--hash", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--kind", "csm"})
+	if err == nil || r.got != nil {
+		t.Fatalf("err=%v got=%v", err, r.got)
+	}
+}
+
+func TestLiftFlags(t *testing.T) {
+	r, port := serveRecorder(t)
+	const a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	r.liftReply = &pb.LiftReply{Rows: 2, StillBlockedRows: 3, StillBlockedKinds: []pb.Kind{pb.Kind_KIND_CSAM, pb.Kind_KIND_MALWARE}, Purged: true, PayloadKnown: true}
+	if err := newApp().Run([]string{"cli", "-H", "127.0.0.1", "-P", port, "lift", "--hash", a, "--reason", "r", "--actor", "owner"}); err != nil {
+		t.Fatal(err)
+	}
+	if want := (&pb.LiftRequest{Infohash: a, Reason: "r", Actor: "owner"}); !proto.Equal(r.gotLift, want) {
+		t.Fatalf("got  %v\nwant %v", r.gotLift, want)
+	}
+	fp := strings.Repeat("ab", 32)
+	if err := newApp().Run([]string{"cli", "-H", "127.0.0.1", "-P", port, "lift", "--fp", fp, "--reason", "r"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.gotLift.GetFingerprint()) != 32 || r.gotLift.GetInfohash() != "" {
+		t.Fatalf("fp lift: %v", r.gotLift)
+	}
+	r.gotLift = nil
+	for _, bad := range [][]string{{}, {"--hash", a, "--fp", fp}, {"--fp", "abcd"}} {
+		if err := newApp().Run(append([]string{"cli", "-H", "127.0.0.1", "-P", port, "lift"}, bad...)); err == nil || r.gotLift != nil {
+			t.Errorf("%v accepted", bad)
+		}
+	}
+}
+
+func TestExemptActor(t *testing.T) {
+	r, port := serveRecorder(t)
+	const a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := newApp().Run([]string{"cli", "-H", "127.0.0.1", "-P", port, "exempt", "--hash", a, "--reason", "x", "--actor", "owner"}); err != nil {
+		t.Fatal(err)
+	}
+	if want := (&pb.ExemptRequest{Infohash: a, Reason: "x", Actor: "owner"}); !proto.Equal(r.gotExempt, want) {
+		t.Fatalf("got %v", r.gotExempt)
 	}
 }

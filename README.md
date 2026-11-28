@@ -50,7 +50,7 @@ The admin port has no Service port and no `containerPort`. It is reached with `k
 
 - **Without a kind**, the public port infers it from the cause (`ILLEGAL_CONTENT` → copyright, `INTIMATE_IMAGE` → intimate image) and the actor from the source (`form`, `mail-intake`), so existing callers need no change. Another kind there is `PERMISSION_DENIED`. The admin port stores a ban without a kind as unspecified and logs a warning; `--require-kind` refuses it, except `purge_now` of hashes that all block already, which only brings their purge forward. A kind on a cause that bans nothing is `INVALID_ARGUMENT`.
 - **Repeats**: a hash that already blocks gets no new row when it has a row of the same kind and risk class and already carries the fingerprint; a new kind or fingerprint is stored. A report without a kind is never another kind, and a kind the public port inferred matches a ban from before kinds with the same cause, so unchanged callers' repeats stay silent. Fingerprint-only bans dedup on fingerprint and kind.
-- **Journal**: every decision (`ban`, `repeat`, `purge_advanced`, `override`, `absorbed`, `exempt`, `lift`, `held`, `confirmed`) goes into the append-only `ban_event` table in the same transaction. A report that bans nothing is journaled as `report` with its cause, source, port and number of hashes only, never the hashes or its text.
+- **Journal**: every decision (`ban`, `repeat`, `purge_advanced`, `override`, `absorbed`, `exempt`, `lift`, `held`, `confirmed`, `purge_published`, `expired`, `vanished`, `inserted`) goes into the append-only `ban_event` table in the same transaction. `purge_published` is every `resource.banned` publish; Sync journals `expired` for a held notice that ran out and, with actor `outside`, `vanished` and `inserted` for rows deleted or added by hand outside the service. A report that bans nothing is journaled as `report` with its cause, source, port and number of hashes only, never the hashes or its text.
 
 ### Form notices confirmed by email
 
@@ -142,6 +142,8 @@ go run ./client --host 127.0.0.1 --port 50051 push \
 #       --subject, --started-at (RFC 3339 or unix seconds), --notice-id, --fingerprint,
 #       --cause illegal|malware|app_error|question|csam_report|intimate_image (default illegal),
 #       --reporter-name, --good-faith, --authorized
+#       --kind csam|risk_class|copyright|intimate_image|malware|other (admin port for all but copyright and intimate_image),
+#       --risk-class <name> (with --kind risk_class; the server normalizes it), --actor <who decided, for the journal>
 
 # a notice held by --form-confirm: the t parameter of the mailed link; prints e.g. "CONFIRMED 2"
 go run ./client --host 127.0.0.1 --port 50051 confirm --token <t>
@@ -151,8 +153,12 @@ go run ./client --host 127.0.0.1 --port 50051 check --hash <infohash>
 # admin port: Exempt, and Push with --purge-now honoured
 kubectl port-forward deploy/abuse-store 50052:50052 &
 go run ./client -H 127.0.0.1 -P 50052 exempt --hash <infohash> --reason "..."
-# prints the rows set exempt; exits 1 with the gRPC error (code = FailedPrecondition / NotFound) otherwise;
+# --actor <who decided> goes to the journal. # prints the rows set exempt; exits 1 with the gRPC error (code = FailedPrecondition / NotFound) otherwise;
 # against the public port it exits 1 with code = Unimplemented
+
+# admin port: remove a ban of any kind, by infohash or by 32-byte hex fingerprint (exactly one)
+go run ./client -H 127.0.0.1 -P 50052 lift --hash <infohash> --reason "..." --actor owner
+# prints rows=<n> still_blocked_rows=<n> still_blocked_kinds=<e.g. CSAM,MALWARE> purged=<bool> payload_known=<bool>
 ```
 
 ## Migrations
