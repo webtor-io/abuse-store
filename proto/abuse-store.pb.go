@@ -21,6 +21,68 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// The kind of a ban. The numbers are stored in the database.
+type Kind int32
+
+const (
+	Kind_KIND_UNSPECIFIED    Kind = 0
+	Kind_KIND_CSAM           Kind = 1
+	Kind_KIND_RISK_CLASS     Kind = 2
+	Kind_KIND_COPYRIGHT      Kind = 3
+	Kind_KIND_INTIMATE_IMAGE Kind = 4
+	Kind_KIND_MALWARE        Kind = 5
+	Kind_KIND_OTHER          Kind = 6
+)
+
+// Enum value maps for Kind.
+var (
+	Kind_name = map[int32]string{
+		0: "KIND_UNSPECIFIED",
+		1: "KIND_CSAM",
+		2: "KIND_RISK_CLASS",
+		3: "KIND_COPYRIGHT",
+		4: "KIND_INTIMATE_IMAGE",
+		5: "KIND_MALWARE",
+		6: "KIND_OTHER",
+	}
+	Kind_value = map[string]int32{
+		"KIND_UNSPECIFIED":    0,
+		"KIND_CSAM":           1,
+		"KIND_RISK_CLASS":     2,
+		"KIND_COPYRIGHT":      3,
+		"KIND_INTIMATE_IMAGE": 4,
+		"KIND_MALWARE":        5,
+		"KIND_OTHER":          6,
+	}
+)
+
+func (x Kind) Enum() *Kind {
+	p := new(Kind)
+	*p = x
+	return p
+}
+
+func (x Kind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (Kind) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_abuse_store_proto_enumTypes[0].Descriptor()
+}
+
+func (Kind) Type() protoreflect.EnumType {
+	return &file_proto_abuse_store_proto_enumTypes[0]
+}
+
+func (x Kind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use Kind.Descriptor instead.
+func (Kind) EnumDescriptor() ([]byte, []int) {
+	return file_proto_abuse_store_proto_rawDescGZIP(), []int{0}
+}
+
 type ConfirmReply_Status int32
 
 const (
@@ -60,11 +122,11 @@ func (x ConfirmReply_Status) String() string {
 }
 
 func (ConfirmReply_Status) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_abuse_store_proto_enumTypes[0].Descriptor()
+	return file_proto_abuse_store_proto_enumTypes[1].Descriptor()
 }
 
 func (ConfirmReply_Status) Type() protoreflect.EnumType {
-	return &file_proto_abuse_store_proto_enumTypes[0]
+	return &file_proto_abuse_store_proto_enumTypes[1]
 }
 
 func (x ConfirmReply_Status) Number() protoreflect.EnumNumber {
@@ -121,11 +183,11 @@ func (x PushRequest_Cause) String() string {
 }
 
 func (PushRequest_Cause) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_abuse_store_proto_enumTypes[1].Descriptor()
+	return file_proto_abuse_store_proto_enumTypes[2].Descriptor()
 }
 
 func (PushRequest_Cause) Type() protoreflect.EnumType {
-	return &file_proto_abuse_store_proto_enumTypes[1]
+	return &file_proto_abuse_store_proto_enumTypes[2]
 }
 
 func (x PushRequest_Cause) Number() protoreflect.EnumNumber {
@@ -134,7 +196,7 @@ func (x PushRequest_Cause) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use PushRequest_Cause.Descriptor instead.
 func (PushRequest_Cause) EnumDescriptor() ([]byte, []int) {
-	return file_proto_abuse_store_proto_rawDescGZIP(), []int{5, 0}
+	return file_proto_abuse_store_proto_rawDescGZIP(), []int{7, 0}
 }
 
 type PushRequest_Source int32
@@ -167,11 +229,11 @@ func (x PushRequest_Source) String() string {
 }
 
 func (PushRequest_Source) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_abuse_store_proto_enumTypes[2].Descriptor()
+	return file_proto_abuse_store_proto_enumTypes[3].Descriptor()
 }
 
 func (PushRequest_Source) Type() protoreflect.EnumType {
-	return &file_proto_abuse_store_proto_enumTypes[2]
+	return &file_proto_abuse_store_proto_enumTypes[3]
 }
 
 func (x PushRequest_Source) Number() protoreflect.EnumNumber {
@@ -180,7 +242,7 @@ func (x PushRequest_Source) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use PushRequest_Source.Descriptor instead.
 func (PushRequest_Source) EnumDescriptor() ([]byte, []int) {
-	return file_proto_abuse_store_proto_rawDescGZIP(), []int{5, 1}
+	return file_proto_abuse_store_proto_rawDescGZIP(), []int{7, 1}
 }
 
 type ConfirmRequest struct {
@@ -285,7 +347,9 @@ type ExemptRequest struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Infohash string                 `protobuf:"bytes,1,opt,name=infohash,proto3" json:"infohash,omitempty"`
 	// Why, for the server log and the letter to support.
-	Reason        string `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	Reason string `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	// Who asks (one of the server's --actors); empty is "not stated".
+	Actor         string `protobuf:"bytes,3,opt,name=actor,proto3" json:"actor,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -330,6 +394,13 @@ func (x *ExemptRequest) GetInfohash() string {
 func (x *ExemptRequest) GetReason() string {
 	if x != nil {
 		return x.Reason
+	}
+	return ""
+}
+
+func (x *ExemptRequest) GetActor() string {
+	if x != nil {
+		return x.Actor
 	}
 	return ""
 }
@@ -379,6 +450,143 @@ func (x *ExemptReply) GetRows() int32 {
 	return 0
 }
 
+type LiftRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Infohash      string                 `protobuf:"bytes,1,opt,name=infohash,proto3" json:"infohash,omitempty"`
+	Fingerprint   []byte                 `protobuf:"bytes,2,opt,name=fingerprint,proto3" json:"fingerprint,omitempty"`
+	Reason        string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	Actor         string                 `protobuf:"bytes,4,opt,name=actor,proto3" json:"actor,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LiftRequest) Reset() {
+	*x = LiftRequest{}
+	mi := &file_proto_abuse_store_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LiftRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LiftRequest) ProtoMessage() {}
+
+func (x *LiftRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_abuse_store_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LiftRequest.ProtoReflect.Descriptor instead.
+func (*LiftRequest) Descriptor() ([]byte, []int) {
+	return file_proto_abuse_store_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *LiftRequest) GetInfohash() string {
+	if x != nil {
+		return x.Infohash
+	}
+	return ""
+}
+
+func (x *LiftRequest) GetFingerprint() []byte {
+	if x != nil {
+		return x.Fingerprint
+	}
+	return nil
+}
+
+func (x *LiftRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *LiftRequest) GetActor() string {
+	if x != nil {
+		return x.Actor
+	}
+	return ""
+}
+
+type LiftReply struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Rows  int32                  `protobuf:"varint,1,opt,name=rows,proto3" json:"rows,omitempty"`
+	// Rows of other hashes that still block through the same fingerprint.
+	StillBlockedRows  int32  `protobuf:"varint,2,opt,name=still_blocked_rows,json=stillBlockedRows,proto3" json:"still_blocked_rows,omitempty"`
+	StillBlockedKinds []Kind `protobuf:"varint,3,rep,packed,name=still_blocked_kinds,json=stillBlockedKinds,proto3,enum=Kind" json:"still_blocked_kinds,omitempty"`
+	Purged            bool   `protobuf:"varint,4,opt,name=purged,proto3" json:"purged,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *LiftReply) Reset() {
+	*x = LiftReply{}
+	mi := &file_proto_abuse_store_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LiftReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LiftReply) ProtoMessage() {}
+
+func (x *LiftReply) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_abuse_store_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LiftReply.ProtoReflect.Descriptor instead.
+func (*LiftReply) Descriptor() ([]byte, []int) {
+	return file_proto_abuse_store_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *LiftReply) GetRows() int32 {
+	if x != nil {
+		return x.Rows
+	}
+	return 0
+}
+
+func (x *LiftReply) GetStillBlockedRows() int32 {
+	if x != nil {
+		return x.StillBlockedRows
+	}
+	return 0
+}
+
+func (x *LiftReply) GetStillBlockedKinds() []Kind {
+	if x != nil {
+		return x.StillBlockedKinds
+	}
+	return nil
+}
+
+func (x *LiftReply) GetPurged() bool {
+	if x != nil {
+		return x.Purged
+	}
+	return false
+}
+
 // The push response message containing
 type PushReply struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -391,7 +599,7 @@ type PushReply struct {
 
 func (x *PushReply) Reset() {
 	*x = PushReply{}
-	mi := &file_proto_abuse_store_proto_msgTypes[4]
+	mi := &file_proto_abuse_store_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -403,7 +611,7 @@ func (x *PushReply) String() string {
 func (*PushReply) ProtoMessage() {}
 
 func (x *PushReply) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_abuse_store_proto_msgTypes[4]
+	mi := &file_proto_abuse_store_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -416,7 +624,7 @@ func (x *PushReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushReply.ProtoReflect.Descriptor instead.
 func (*PushReply) Descriptor() ([]byte, []int) {
-	return file_proto_abuse_store_proto_rawDescGZIP(), []int{4}
+	return file_proto_abuse_store_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *PushReply) GetConfirmationSent() bool {
@@ -459,16 +667,23 @@ type PushRequest struct {
 	// to act for them. Stored on the rows for audit and shown to support. With
 	// --form-confirm, an ILLEGAL_CONTENT notice from the form on the public
 	// port needs all three and email (INTIMATE_IMAGE needs email only).
-	ReporterName  string `protobuf:"bytes,14,opt,name=reporter_name,json=reporterName,proto3" json:"reporter_name,omitempty"`
-	GoodFaith     bool   `protobuf:"varint,15,opt,name=good_faith,json=goodFaith,proto3" json:"good_faith,omitempty"`
-	Authorized    bool   `protobuf:"varint,16,opt,name=authorized,proto3" json:"authorized,omitempty"`
+	ReporterName string `protobuf:"bytes,14,opt,name=reporter_name,json=reporterName,proto3" json:"reporter_name,omitempty"`
+	GoodFaith    bool   `protobuf:"varint,15,opt,name=good_faith,json=goodFaith,proto3" json:"good_faith,omitempty"`
+	Authorized   bool   `protobuf:"varint,16,opt,name=authorized,proto3" json:"authorized,omitempty"`
+	// What kind of ban this is. Empty (UNSPECIFIED) on the public port is derived
+	// from cause; on the admin port it is stored as UNSPECIFIED.
+	Kind Kind `protobuf:"varint,17,opt,name=kind,proto3,enum=Kind" json:"kind,omitempty"`
+	// Required with KIND_RISK_CLASS: one of the server's --risk-classes.
+	RiskClass string `protobuf:"bytes,18,opt,name=risk_class,json=riskClass,proto3" json:"risk_class,omitempty"`
+	// Who pushes (one of the server's --actors); empty is "not stated".
+	Actor         string `protobuf:"bytes,19,opt,name=actor,proto3" json:"actor,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PushRequest) Reset() {
 	*x = PushRequest{}
-	mi := &file_proto_abuse_store_proto_msgTypes[5]
+	mi := &file_proto_abuse_store_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -480,7 +695,7 @@ func (x *PushRequest) String() string {
 func (*PushRequest) ProtoMessage() {}
 
 func (x *PushRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_abuse_store_proto_msgTypes[5]
+	mi := &file_proto_abuse_store_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -493,7 +708,7 @@ func (x *PushRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushRequest.ProtoReflect.Descriptor instead.
 func (*PushRequest) Descriptor() ([]byte, []int) {
-	return file_proto_abuse_store_proto_rawDescGZIP(), []int{5}
+	return file_proto_abuse_store_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *PushRequest) GetNoticeId() string {
@@ -608,6 +823,27 @@ func (x *PushRequest) GetAuthorized() bool {
 	return false
 }
 
+func (x *PushRequest) GetKind() Kind {
+	if x != nil {
+		return x.Kind
+	}
+	return Kind_KIND_UNSPECIFIED
+}
+
+func (x *PushRequest) GetRiskClass() string {
+	if x != nil {
+		return x.RiskClass
+	}
+	return ""
+}
+
+func (x *PushRequest) GetActor() string {
+	if x != nil {
+		return x.Actor
+	}
+	return ""
+}
+
 // The check request message containing the infoHash and, optionally, the
 // content fingerprints of the same torrent. A match on either blocks: the
 // infohash catches the exact torrent, a fingerprint catches the same payload
@@ -622,7 +858,7 @@ type CheckRequest struct {
 
 func (x *CheckRequest) Reset() {
 	*x = CheckRequest{}
-	mi := &file_proto_abuse_store_proto_msgTypes[6]
+	mi := &file_proto_abuse_store_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -634,7 +870,7 @@ func (x *CheckRequest) String() string {
 func (*CheckRequest) ProtoMessage() {}
 
 func (x *CheckRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_abuse_store_proto_msgTypes[6]
+	mi := &file_proto_abuse_store_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -647,7 +883,7 @@ func (x *CheckRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckRequest.ProtoReflect.Descriptor instead.
 func (*CheckRequest) Descriptor() ([]byte, []int) {
-	return file_proto_abuse_store_proto_rawDescGZIP(), []int{6}
+	return file_proto_abuse_store_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *CheckRequest) GetInfohash() string {
@@ -674,7 +910,7 @@ type CheckReply struct {
 
 func (x *CheckReply) Reset() {
 	*x = CheckReply{}
-	mi := &file_proto_abuse_store_proto_msgTypes[7]
+	mi := &file_proto_abuse_store_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -686,7 +922,7 @@ func (x *CheckReply) String() string {
 func (*CheckReply) ProtoMessage() {}
 
 func (x *CheckReply) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_abuse_store_proto_msgTypes[7]
+	mi := &file_proto_abuse_store_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -699,7 +935,7 @@ func (x *CheckReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CheckReply.ProtoReflect.Descriptor instead.
 func (*CheckReply) Descriptor() ([]byte, []int) {
-	return file_proto_abuse_store_proto_rawDescGZIP(), []int{7}
+	return file_proto_abuse_store_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *CheckReply) GetExists() bool {
@@ -723,14 +959,25 @@ const file_proto_abuse_store_proto_rawDesc = "" +
 	"\aUNKNOWN\x10\x00\x12\r\n" +
 	"\tCONFIRMED\x10\x01\x12\x15\n" +
 	"\x11ALREADY_CONFIRMED\x10\x02\x12\v\n" +
-	"\aEXPIRED\x10\x03\"C\n" +
+	"\aEXPIRED\x10\x03\"Y\n" +
 	"\rExemptRequest\x12\x1a\n" +
 	"\binfohash\x18\x01 \x01(\tR\binfohash\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"!\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x14\n" +
+	"\x05actor\x18\x03 \x01(\tR\x05actor\"!\n" +
 	"\vExemptReply\x12\x12\n" +
-	"\x04rows\x18\x01 \x01(\x05R\x04rows\"8\n" +
+	"\x04rows\x18\x01 \x01(\x05R\x04rows\"y\n" +
+	"\vLiftRequest\x12\x1a\n" +
+	"\binfohash\x18\x01 \x01(\tR\binfohash\x12 \n" +
+	"\vfingerprint\x18\x02 \x01(\fR\vfingerprint\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\x12\x14\n" +
+	"\x05actor\x18\x04 \x01(\tR\x05actor\"\x9c\x01\n" +
+	"\tLiftReply\x12\x12\n" +
+	"\x04rows\x18\x01 \x01(\x05R\x04rows\x12,\n" +
+	"\x12still_blocked_rows\x18\x02 \x01(\x05R\x10stillBlockedRows\x125\n" +
+	"\x13still_blocked_kinds\x18\x03 \x03(\x0e2\x05.KindR\x11stillBlockedKinds\x12\x16\n" +
+	"\x06purged\x18\x04 \x01(\bR\x06purged\"8\n" +
 	"\tPushReply\x12+\n" +
-	"\x11confirmation_sent\x18\x01 \x01(\bR\x10confirmationSent\"\x97\x05\n" +
+	"\x11confirmation_sent\x18\x01 \x01(\bR\x10confirmationSent\"\xe7\x05\n" +
 	"\vPushRequest\x12\x1b\n" +
 	"\tnotice_id\x18\x01 \x01(\tR\bnoticeId\x12\x1a\n" +
 	"\binfohash\x18\x02 \x01(\tR\binfohash\x12\x1a\n" +
@@ -752,7 +999,11 @@ const file_proto_abuse_store_proto_rawDesc = "" +
 	"good_faith\x18\x0f \x01(\bR\tgoodFaith\x12\x1e\n" +
 	"\n" +
 	"authorized\x18\x10 \x01(\bR\n" +
-	"authorized\"k\n" +
+	"authorized\x12\x19\n" +
+	"\x04kind\x18\x11 \x01(\x0e2\x05.KindR\x04kind\x12\x1d\n" +
+	"\n" +
+	"risk_class\x18\x12 \x01(\tR\triskClass\x12\x14\n" +
+	"\x05actor\x18\x13 \x01(\tR\x05actor\"k\n" +
 	"\x05Cause\x12\x13\n" +
 	"\x0fILLEGAL_CONTENT\x10\x00\x12\v\n" +
 	"\aMALWARE\x10\x01\x12\r\n" +
@@ -768,14 +1019,25 @@ const file_proto_abuse_store_proto_rawDesc = "" +
 	"\vfingerprint\x18\x02 \x01(\fR\vfingerprint\"$\n" +
 	"\n" +
 	"CheckReply\x12\x16\n" +
-	"\x06exists\x18\x01 \x01(\bR\x06exists2\xae\x01\n" +
+	"\x06exists\x18\x01 \x01(\bR\x06exists*\x8f\x01\n" +
+	"\x04Kind\x12\x14\n" +
+	"\x10KIND_UNSPECIFIED\x10\x00\x12\r\n" +
+	"\tKIND_CSAM\x10\x01\x12\x13\n" +
+	"\x0fKIND_RISK_CLASS\x10\x02\x12\x12\n" +
+	"\x0eKIND_COPYRIGHT\x10\x03\x12\x17\n" +
+	"\x13KIND_INTIMATE_IMAGE\x10\x04\x12\x10\n" +
+	"\fKIND_MALWARE\x10\x05\x12\x0e\n" +
+	"\n" +
+	"KIND_OTHER\x10\x062\xd2\x01\n" +
 	"\n" +
 	"AbuseStore\x12\"\n" +
 	"\x04Push\x12\f.PushRequest\x1a\n" +
 	".PushReply\"\x00\x12%\n" +
 	"\x05Check\x12\r.CheckRequest\x1a\v.CheckReply\"\x00\x12(\n" +
 	"\x06Exempt\x12\x0e.ExemptRequest\x1a\f.ExemptReply\"\x00\x12+\n" +
-	"\aConfirm\x12\x0f.ConfirmRequest\x1a\r.ConfirmReply\"\x00B\x04Z\x02./b\x06proto3"
+	"\aConfirm\x12\x0f.ConfirmRequest\x1a\r.ConfirmReply\"\x00\x12\"\n" +
+	"\x04Lift\x12\f.LiftRequest\x1a\n" +
+	".LiftReply\"\x00B\x04Z\x02./b\x06proto3"
 
 var (
 	file_proto_abuse_store_proto_rawDescOnce sync.Once
@@ -789,38 +1051,45 @@ func file_proto_abuse_store_proto_rawDescGZIP() []byte {
 	return file_proto_abuse_store_proto_rawDescData
 }
 
-var file_proto_abuse_store_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_proto_abuse_store_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_proto_abuse_store_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
+var file_proto_abuse_store_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_proto_abuse_store_proto_goTypes = []any{
-	(ConfirmReply_Status)(0), // 0: ConfirmReply.Status
-	(PushRequest_Cause)(0),   // 1: PushRequest.Cause
-	(PushRequest_Source)(0),  // 2: PushRequest.Source
-	(*ConfirmRequest)(nil),   // 3: ConfirmRequest
-	(*ConfirmReply)(nil),     // 4: ConfirmReply
-	(*ExemptRequest)(nil),    // 5: ExemptRequest
-	(*ExemptReply)(nil),      // 6: ExemptReply
-	(*PushReply)(nil),        // 7: PushReply
-	(*PushRequest)(nil),      // 8: PushRequest
-	(*CheckRequest)(nil),     // 9: CheckRequest
-	(*CheckReply)(nil),       // 10: CheckReply
+	(Kind)(0),                // 0: Kind
+	(ConfirmReply_Status)(0), // 1: ConfirmReply.Status
+	(PushRequest_Cause)(0),   // 2: PushRequest.Cause
+	(PushRequest_Source)(0),  // 3: PushRequest.Source
+	(*ConfirmRequest)(nil),   // 4: ConfirmRequest
+	(*ConfirmReply)(nil),     // 5: ConfirmReply
+	(*ExemptRequest)(nil),    // 6: ExemptRequest
+	(*ExemptReply)(nil),      // 7: ExemptReply
+	(*LiftRequest)(nil),      // 8: LiftRequest
+	(*LiftReply)(nil),        // 9: LiftReply
+	(*PushReply)(nil),        // 10: PushReply
+	(*PushRequest)(nil),      // 11: PushRequest
+	(*CheckRequest)(nil),     // 12: CheckRequest
+	(*CheckReply)(nil),       // 13: CheckReply
 }
 var file_proto_abuse_store_proto_depIdxs = []int32{
-	0,  // 0: ConfirmReply.status:type_name -> ConfirmReply.Status
-	1,  // 1: PushRequest.cause:type_name -> PushRequest.Cause
-	2,  // 2: PushRequest.source:type_name -> PushRequest.Source
-	8,  // 3: AbuseStore.Push:input_type -> PushRequest
-	9,  // 4: AbuseStore.Check:input_type -> CheckRequest
-	5,  // 5: AbuseStore.Exempt:input_type -> ExemptRequest
-	3,  // 6: AbuseStore.Confirm:input_type -> ConfirmRequest
-	7,  // 7: AbuseStore.Push:output_type -> PushReply
-	10, // 8: AbuseStore.Check:output_type -> CheckReply
-	6,  // 9: AbuseStore.Exempt:output_type -> ExemptReply
-	4,  // 10: AbuseStore.Confirm:output_type -> ConfirmReply
-	7,  // [7:11] is the sub-list for method output_type
-	3,  // [3:7] is the sub-list for method input_type
-	3,  // [3:3] is the sub-list for extension type_name
-	3,  // [3:3] is the sub-list for extension extendee
-	0,  // [0:3] is the sub-list for field type_name
+	1,  // 0: ConfirmReply.status:type_name -> ConfirmReply.Status
+	0,  // 1: LiftReply.still_blocked_kinds:type_name -> Kind
+	2,  // 2: PushRequest.cause:type_name -> PushRequest.Cause
+	3,  // 3: PushRequest.source:type_name -> PushRequest.Source
+	0,  // 4: PushRequest.kind:type_name -> Kind
+	11, // 5: AbuseStore.Push:input_type -> PushRequest
+	12, // 6: AbuseStore.Check:input_type -> CheckRequest
+	6,  // 7: AbuseStore.Exempt:input_type -> ExemptRequest
+	4,  // 8: AbuseStore.Confirm:input_type -> ConfirmRequest
+	8,  // 9: AbuseStore.Lift:input_type -> LiftRequest
+	10, // 10: AbuseStore.Push:output_type -> PushReply
+	13, // 11: AbuseStore.Check:output_type -> CheckReply
+	7,  // 12: AbuseStore.Exempt:output_type -> ExemptReply
+	5,  // 13: AbuseStore.Confirm:output_type -> ConfirmReply
+	9,  // 14: AbuseStore.Lift:output_type -> LiftReply
+	10, // [10:15] is the sub-list for method output_type
+	5,  // [5:10] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_proto_abuse_store_proto_init() }
@@ -833,8 +1102,8 @@ func file_proto_abuse_store_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_abuse_store_proto_rawDesc), len(file_proto_abuse_store_proto_rawDesc)),
-			NumEnums:      3,
-			NumMessages:   8,
+			NumEnums:      4,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

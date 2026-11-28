@@ -23,6 +23,7 @@ const (
 	AbuseStore_Check_FullMethodName   = "/AbuseStore/Check"
 	AbuseStore_Exempt_FullMethodName  = "/AbuseStore/Exempt"
 	AbuseStore_Confirm_FullMethodName = "/AbuseStore/Confirm"
+	AbuseStore_Lift_FullMethodName    = "/AbuseStore/Lift"
 )
 
 // AbuseStoreClient is the client API for AbuseStore service.
@@ -45,6 +46,9 @@ type AbuseStoreClient interface {
 	// Once confirmed, the notice is stored and mailed like any other Push.
 	// Served on both ports: the token is the credential.
 	Confirm(ctx context.Context, in *ConfirmRequest, opts ...grpc.CallOption) (*ConfirmReply, error)
+	// Lifts a ban: removes the hash (and its fingerprint) from the blocklist.
+	// Served on the admin port only.
+	Lift(ctx context.Context, in *LiftRequest, opts ...grpc.CallOption) (*LiftReply, error)
 }
 
 type abuseStoreClient struct {
@@ -95,6 +99,16 @@ func (c *abuseStoreClient) Confirm(ctx context.Context, in *ConfirmRequest, opts
 	return out, nil
 }
 
+func (c *abuseStoreClient) Lift(ctx context.Context, in *LiftRequest, opts ...grpc.CallOption) (*LiftReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LiftReply)
+	err := c.cc.Invoke(ctx, AbuseStore_Lift_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AbuseStoreServer is the server API for AbuseStore service.
 // All implementations must embed UnimplementedAbuseStoreServer
 // for forward compatibility.
@@ -115,6 +129,9 @@ type AbuseStoreServer interface {
 	// Once confirmed, the notice is stored and mailed like any other Push.
 	// Served on both ports: the token is the credential.
 	Confirm(context.Context, *ConfirmRequest) (*ConfirmReply, error)
+	// Lifts a ban: removes the hash (and its fingerprint) from the blocklist.
+	// Served on the admin port only.
+	Lift(context.Context, *LiftRequest) (*LiftReply, error)
 	mustEmbedUnimplementedAbuseStoreServer()
 }
 
@@ -136,6 +153,9 @@ func (UnimplementedAbuseStoreServer) Exempt(context.Context, *ExemptRequest) (*E
 }
 func (UnimplementedAbuseStoreServer) Confirm(context.Context, *ConfirmRequest) (*ConfirmReply, error) {
 	return nil, status.Error(codes.Unimplemented, "method Confirm not implemented")
+}
+func (UnimplementedAbuseStoreServer) Lift(context.Context, *LiftRequest) (*LiftReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method Lift not implemented")
 }
 func (UnimplementedAbuseStoreServer) mustEmbedUnimplementedAbuseStoreServer() {}
 func (UnimplementedAbuseStoreServer) testEmbeddedByValue()                    {}
@@ -230,6 +250,24 @@ func _AbuseStore_Confirm_Handler(srv interface{}, ctx context.Context, dec func(
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AbuseStore_Lift_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LiftRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AbuseStoreServer).Lift(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AbuseStore_Lift_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AbuseStoreServer).Lift(ctx, req.(*LiftRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AbuseStore_ServiceDesc is the grpc.ServiceDesc for AbuseStore service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -252,6 +290,10 @@ var AbuseStore_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Confirm",
 			Handler:    _AbuseStore_Confirm_Handler,
+		},
+		{
+			MethodName: "Lift",
+			Handler:    _AbuseStore_Lift_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

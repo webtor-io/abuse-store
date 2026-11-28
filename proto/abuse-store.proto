@@ -22,6 +22,10 @@ service AbuseStore {
   // Once confirmed, the notice is stored and mailed like any other Push.
   // Served on both ports: the token is the credential.
   rpc Confirm (ConfirmRequest) returns (ConfirmReply) {}
+
+  // Lifts a ban: removes the hash (and its fingerprint) from the blocklist.
+  // Served on the admin port only.
+  rpc Lift (LiftRequest) returns (LiftReply) {}
 }
 
 message ConfirmRequest {
@@ -48,11 +52,39 @@ message ExemptRequest {
   string infohash = 1;
   // Why, for the server log and the letter to support.
   string reason = 2;
+  // Who asks (one of the server's --actors); empty is "not stated".
+  string actor = 3;
 }
 
 // rows is how many rows were set exempt; 0 when the infohash already was.
 message ExemptReply {
   int32 rows = 1;
+}
+
+// The kind of a ban. The numbers are stored in the database.
+enum Kind {
+  KIND_UNSPECIFIED    = 0;
+  KIND_CSAM           = 1;
+  KIND_RISK_CLASS     = 2;
+  KIND_COPYRIGHT      = 3;
+  KIND_INTIMATE_IMAGE = 4;
+  KIND_MALWARE        = 5;
+  KIND_OTHER          = 6;
+}
+
+message LiftRequest {
+  string infohash    = 1;
+  bytes  fingerprint = 2;
+  string reason      = 3;
+  string actor       = 4;
+}
+
+message LiftReply {
+  int32 rows = 1;
+  // Rows of other hashes that still block through the same fingerprint.
+  int32 still_blocked_rows = 2;
+  repeated Kind still_blocked_kinds = 3;
+  bool purged = 4;
 }
 
 // The push response message containing
@@ -112,6 +144,13 @@ message PushRequest {
   string reporter_name = 14;
   bool   good_faith    = 15;
   bool   authorized    = 16;
+  // What kind of ban this is. Empty (UNSPECIFIED) on the public port is derived
+  // from cause; on the admin port it is stored as UNSPECIFIED.
+  Kind   kind          = 17;
+  // Required with KIND_RISK_CLASS: one of the server's --risk-classes.
+  string risk_class    = 18;
+  // Who pushes (one of the server's --actors); empty is "not stated".
+  string actor         = 19;
 }
 
 // The check request message containing the infoHash and, optionally, the

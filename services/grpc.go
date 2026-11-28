@@ -110,6 +110,7 @@ type GRPC struct {
 	ln          net.Listener
 	store       *Store
 	mailer      *Mailer
+	policy      *Policy
 	mu          sync.Mutex
 	gs          *grpc.Server
 }
@@ -120,6 +121,7 @@ func NewGRPC(c *cli.Context, s *Store, mr *Mailer) *GRPC {
 		port:        c.Int(grpcPortFlag),
 		formConfirm: c.Bool(formConfirmFlag),
 		confirmURL:  c.String(confirmURLFlag),
+		policy:      NewPolicy(c),
 		store:       s,
 		mailer:      mr,
 	}
@@ -134,6 +136,7 @@ func NewAdminGRPC(c *cli.Context, s *Store, mr *Mailer) *GRPC {
 		host:   adminHost,
 		port:   c.Int(adminPortFlag),
 		admin:  true,
+		policy: NewPolicy(c),
 		store:  s,
 		mailer: mr,
 	}

@@ -29,6 +29,7 @@ func configureServe(c *cli.Command) {
 	c.Flags = cs.RegisterPGFlags(c.Flags)
 	c.Flags = cs.RegisterNATSFlags(c.Flags)
 	c.Flags = s.RegisterGRPCFlags(c.Flags)
+	c.Flags = s.RegisterPolicyFlags(c.Flags)
 	c.Flags = s.RegisterStoreFlags(c.Flags)
 	c.Flags = s.RegisterSMTPFlags(c.Flags)
 	c.Flags = s.RegisterMailerFlags(c.Flags)
