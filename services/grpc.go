@@ -214,6 +214,10 @@ func (s *GRPC) Push(ctx context.Context, in *pb.PushRequest) (*pb.PushReply, err
 		Authorized:   in.GetAuthorized(),
 	}
 	if !bans(in.GetCause()) {
+		if in.GetKind() != pb.Kind_KIND_UNSPECIFIED || in.GetRiskClass() != "" {
+			return nil, status.Error(codes.InvalidArgument, "a kind is a kind of ban, and this cause bans nothing")
+		}
+		s.store.RecordReport(ctx, a.Cause, a.Source, s.portName(), len(named(hashes)))
 		n := &Notice{Abuse: a}
 		for _, h := range hashes {
 			n.Hashes = append(n.Hashes, NoticeHash{Infohash: h})
@@ -221,25 +225,105 @@ func (s *GRPC) Push(ctx context.Context, in *pb.PushRequest) (*pb.PushReply, err
 		s.notify(n)
 		return &pb.PushReply{}, nil
 	}
+	if err := s.prepareKind(a, in, hashes); err != nil {
+		return nil, err
+	}
 	// Only the public listener has formConfirm (NewGRPC): the automated
 	// intake (MAIL) and the admin port ban as before.
 	if s.formConfirm && in.GetSource() == pb.PushRequest_FORM {
 		return s.askConfirmation(ctx, a, hashes)
 	}
 	// The block is immediate; the purge waits out the delay unless the caller
-	// on the admin port or the server (delay 0) says otherwise. Sync publishes
-	// once it is due.
-	override := in.GetPurgeNow() && s.admin
+	// on the admin port, the kind (CSAM, a risk class) or the server (delay 0)
+	// says otherwise. Sync publishes once it is due.
+	override := in.GetPurgeNow() && s.admin || forcesPurgeNow(pb.Kind(a.Kind))
 	if in.GetPurgeNow() && !s.admin {
 		log.WithField("notice_id", noticeID).WithField("infohash", strings.Join(hashes, ",")).
 			Warn("purge_now ignored on the public port")
 	}
-	n, err := s.ban(ctx, a, hashes, override)
+	n, err := s.ban(ctx, a, hashes, override, nil)
 	if err != nil {
 		return nil, err
 	}
 	s.notify(n)
 	return &pb.PushReply{}, nil
+}
+
+// Ports as the rows and the journal name them.
+const (
+	portPublic = "public"
+	portAdmin  = "admin"
+)
+
+func (s *GRPC) portName() string {
+	if s.admin {
+		return portAdmin
+	}
+	return portPublic
+}
+
+// pol is the configured policy, or the default for a GRPC built without one.
+func (s *GRPC) pol() *Policy {
+	if s.policy == nil {
+		return defaultPolicy()
+	}
+	return s.policy
+}
+
+// prepareKind resolves the ban's kind and risk class (Policy.Resolve) and its
+// actor, and stamps them on a with the port. The public port derives the
+// actor from the source and ignores the caller's: nobody there speaks for
+// the owner or an agent.
+//
+// --require-kind spares one admin call without a kind: purge_now of hashes
+// that all block already, with no fingerprint, which only brings their purge
+// forward (purge_advanced) and stores no row.
+func (s *GRPC) prepareKind(a *m.Abuse, in *pb.PushRequest, hashes []string) error {
+	p := s.pol()
+	advance := s.admin && in.GetKind() == pb.Kind_KIND_UNSPECIFIED && in.GetPurgeNow() && len(in.GetFingerprint()) == 0 &&
+		!slices.ContainsFunc(hashes, func(h string) bool { return s.store.Check(h, nil) != nil })
+	if advance && p.RequireKind {
+		q := *p
+		q.RequireKind = false
+		p = &q
+	}
+	k, class, err := p.Resolve(in, s.admin)
+	if err != nil {
+		return err
+	}
+	actor := in.GetActor()
+	if !s.admin {
+		actor = ""
+	}
+	if actor, err = p.Actor(actor, s.admin, in.GetSource()); err != nil {
+		return err
+	}
+	if k == pb.Kind_KIND_UNSPECIFIED && !advance {
+		log.WithField("notice_id", a.NoticeID).WithField("actor", actor).Warn("admin ban without a kind")
+	}
+	a.Kind, a.RiskClass, a.Actor, a.Port = int(k), class, actor, s.portName()
+	return nil
+}
+
+// inferKind gives a held form notice from before kinds existed (no Kind, no
+// Port in its JSON) what the public port would give it now: the kind its
+// cause implies, the port, and the actor its source implies.
+func inferKind(a *m.Abuse) {
+	if a.Kind != int(pb.Kind_KIND_UNSPECIFIED) || a.Port == portAdmin {
+		return
+	}
+	switch pb.PushRequest_Cause(a.Cause) {
+	case pb.PushRequest_ILLEGAL_CONTENT:
+		a.Kind = int(pb.Kind_KIND_COPYRIGHT)
+	case pb.PushRequest_INTIMATE_IMAGE:
+		a.Kind = int(pb.Kind_KIND_INTIMATE_IMAGE)
+	}
+	if a.Port == "" {
+		a.Port = portPublic
+	}
+	if a.Actor == "" {
+		a.Actor, _ = defaultPolicy().Actor("", false, pb.PushRequest_Source(a.Source))
+	}
 }
 
 // bans reports whether a notice of cause c blocks what it names. The others
@@ -250,8 +334,9 @@ func bans(c pb.PushRequest_Cause) bool {
 }
 
 // ban stores a banning notice, hash by hash, and returns it for the letters;
-// AlreadyExists when it changed nothing.
-func (s *GRPC) ban(ctx context.Context, a *m.Abuse, hashes []string, override bool) (*Notice, error) {
+// AlreadyExists when it changed nothing. pre is journaled with the first
+// hash, in its transaction.
+func (s *GRPC) ban(ctx context.Context, a *m.Abuse, hashes []string, override bool, pre []*m.BanEvent) (*Notice, error) {
 	n := &Notice{Abuse: a}
 	n.PurgeNow = override || s.store.pd <= 0
 	a.PurgeAfter = time.Now()
@@ -266,10 +351,11 @@ func (s *GRPC) ban(ctx context.Context, a *m.Abuse, hashes []string, override bo
 			// extras'.
 			row.Fingerprint = nil
 		}
-		nh, err := s.store.Push(ctx, &row, override)
+		nh, err := s.store.push(ctx, &row, override, pre)
 		if err != nil {
 			return nil, err
 		}
+		pre = nil
 		if nh.Exempt {
 			log.WithField("infohash", h).Info("report for exempt infohash not added to stoplist")
 		} else if n.PurgeNow {
@@ -280,9 +366,9 @@ func (s *GRPC) ban(ctx context.Context, a *m.Abuse, hashes []string, override bo
 		}
 		n.Hashes = append(n.Hashes, nh)
 	}
-	// Silent only when nothing changed: every hash already blocked (an exempt
-	// or overridden one was not) and no purge brought forward.
-	if !slices.ContainsFunc(n.Hashes, func(h NoticeHash) bool { return !h.Existed || h.Advanced }) {
+	// Silent only when nothing changed: every hash a Repeat (an exempt,
+	// overridden or escalated one was not) and no purge brought forward.
+	if !slices.ContainsFunc(n.Hashes, func(h NoticeHash) bool { return !h.Repeat || h.Advanced }) {
 		return nil, status.Errorf(codes.AlreadyExists, "abuse notice with infoHash=%v already exists", strings.Join(hashes, ","))
 	}
 	return n, nil
@@ -328,7 +414,7 @@ func (s *GRPC) askConfirmation(ctx context.Context, a *m.Abuse, hashes []string)
 	tok := make([]byte, tokenSize)
 	_, _ = rand.Read(tok) // never fails (crypto/rand, Go 1.24+)
 	th := sha256.Sum256(tok)
-	expires, err := s.store.AddUnconfirmed(ctx, th[:], a.Email, notice)
+	expires, err := s.store.AddUnconfirmed(ctx, th[:], a.Email, notice, noticeEvent(evHeld, a, hashes))
 	if errors.Is(err, ErrTooManyNotices) {
 		return nil, status.Error(codes.ResourceExhausted, err.Error())
 	} else if err != nil {
@@ -337,8 +423,7 @@ func (s *GRPC) askConfirmation(ctx context.Context, a *m.Abuse, hashes []string)
 	link := s.confirmURL + "?t=" + base64.RawURLEncoding.EncodeToString(tok)
 	// Sent before replying, unlike the other letters: without it the notice
 	// can never be confirmed, and the reporter is told to look for it.
-	named := slices.DeleteFunc(slices.Clone(hashes), func(h string) bool { return h == "" })
-	if err := s.mailer.SendConfirmEmail(a.Email, a.NoticeID, link, named, expires); err != nil {
+	if err := s.mailer.SendConfirmEmail(a.Email, a.NoticeID, link, named(hashes), expires); err != nil {
 		log.WithError(err).WithField("notice_id", a.NoticeID).Error("failed to send confirmation email")
 		if err := s.store.DropUnconfirmed(th[:]); err != nil {
 			log.WithError(err).WithField("notice_id", a.NoticeID).Error("failed to drop unconfirmed notice")
@@ -367,8 +452,11 @@ func (s *GRPC) Confirm(ctx context.Context, in *pb.ConfirmRequest) (*pb.ConfirmR
 		if err := json.Unmarshal(notice, &p); err != nil {
 			return err
 		}
+		// The kind, actor and port are the public port's, stored when it was
+		// held, whichever listener confirms it.
+		inferKind(p.Abuse)
 		var berr error
-		if n, berr = s.ban(ctx, p.Abuse, p.Hashes, false); status.Code(berr) == codes.AlreadyExists {
+		if n, berr = s.ban(ctx, p.Abuse, p.Hashes, false, []*m.BanEvent{noticeEvent(evConfirmed, p.Abuse, p.Hashes)}); status.Code(berr) == codes.AlreadyExists {
 			return nil
 		}
 		return berr
@@ -389,7 +477,7 @@ func (s *GRPC) Confirm(ctx context.Context, in *pb.ConfirmRequest) (*pb.ConfirmR
 		s.notify(n)
 	}
 	log.WithField("notice_id", p.Abuse.NoticeID).Info("notice confirmed")
-	return &pb.ConfirmReply{Status: pb.ConfirmReply_CONFIRMED, Hashes: int32(len(slices.DeleteFunc(p.Hashes, func(h string) bool { return h == "" })))}, nil
+	return &pb.ConfirmReply{Status: pb.ConfirmReply_CONFIRMED, Hashes: int32(len(named(p.Hashes)))}, nil
 }
 
 // noticeInfohashes normalizes and validates the primary infohash and the

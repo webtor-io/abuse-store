@@ -15,6 +15,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
 	m "github.com/webtor-io/abuse-store/models"
+	pb "github.com/webtor-io/abuse-store/proto"
 	cs "github.com/webtor-io/common-services"
 )
 
@@ -459,23 +460,36 @@ func (s *Store) Check(i string, fingerprint []byte) error {
 
 // Push stores one infohash of a notice and reports what became of it. It
 // holds mu throughout, so Sync's prune and Exempt's cache reload come before
-// or after it, never in the middle, and one transaction makes the decision
-// and the write.
+// or after it, never in the middle, and one transaction makes the decision,
+// the write and its entries in the journal (ban_event).
 //
 // An ordinary report of an exempt infohash is absorbed (Exempt, nothing
-// stored); one of an infohash already blocked gets no new row (Existed).
+// stored). One of an infohash already blocked (Existed) is a Repeat, with no
+// new row, when a row of the hash has its kind and risk class (a report with
+// no kind is never another kind) and its fingerprint, if any, is already on
+// one of them; otherwise it is Escalated and gets a row of its own, so the
+// heavier kind or the new fingerprint is on record and blocks. A
+// fingerprint-only ban (no infohash) dedups the same way among the
+// fingerprint-only rows of its fingerprint.
 //
-// An override (purge_now on the admin port: the owner's or the agents' ban)
-// beats every exemption, set by hand or with Exempt: in the same transaction
-// it clears exempt on the infohash's rows (Overridden), brings any pending
-// purge forward (Advanced) and stores the row, and the caller publishes. The
-// rows are read FOR UPDATE, so an Exempt racing it either commits first and
-// is cleared here, or waits and then finds the ban due and refuses.
+// An override (purge_now on the admin port, or a kind always purged at once:
+// the owner's or the agents' ban) beats every exemption, set by hand or with
+// Exempt: in the same transaction it clears exempt on the infohash's rows
+// (Overridden), brings any pending purge forward (Advanced) and stores the
+// row, and the caller publishes. The rows are read FOR UPDATE, so an Exempt
+// racing it either commits first and is cleared here, or waits and then finds
+// the ban due and refuses.
 //
 // ponytail: an override waits for a row lock held elsewhere (an open hand
 // UPDATE in psql) while holding mu, stalling Push and Sync on the replica
 // until the lock goes or ctx ends; take the row locks before mu if that bites.
 func (s *Store) Push(ctx context.Context, a *m.Abuse, override bool) (NoticeHash, error) {
+	return s.push(ctx, a, override, nil)
+}
+
+// push is Push journaling pre first, in the same transaction: the notice's
+// own events (Confirm's), so they commit or roll back with its first hash.
+func (s *Store) push(ctx context.Context, a *m.Abuse, override bool, pre []*m.BanEvent) (NoticeHash, error) {
 	nh := NoticeHash{Infohash: a.Infohash}
 	if len(a.Fingerprint) != 0 && len(a.Fingerprint) != fingerprintSize {
 		// Refuse rather than store: a malformed digest would sit in the index
@@ -497,34 +511,60 @@ func (s *Store) Push(ctx context.Context, a *m.Abuse, override bool) (NoticeHash
 	// Postgres, not the cache: an exemption set by hand must hold for the very
 	// next report, not after the next sync.
 	var rows []*m.Abuse
-	if a.Infohash != "" {
-		q := tx.Model(&rows).Where("infohash = ?", a.Infohash)
-		if override {
-			q = q.For("UPDATE")
-		}
-		if err := q.Select(); err != nil {
-			return nh, errors.Wrap(err, "failed to read the infohash's rows")
-		}
+	q := tx.Model(&rows).Where("infohash = ?", a.Infohash)
+	if a.Infohash == "" {
+		// Fingerprint-only rows have a NULL infohash (go-pg omits the empty
+		// string). Exemption is per infohash: these rows have none to share,
+		// and an exempt one (set by hand) blocks nothing.
+		q = tx.Model(&rows).Where("infohash IS NULL OR infohash = ''").Where("fingerprint = ?", a.Fingerprint).Where("NOT exempt")
+	}
+	if override {
+		q = q.For("UPDATE")
+	}
+	if err := q.Select(); err != nil {
+		return nh, errors.Wrap(err, "failed to read the infohash's rows")
 	}
 	now := time.Now()
 	exempt := false
-	for _, r := range rows {
-		exempt = exempt || r.Exempt
-		nh.Advanced = nh.Advanced || override && !r.Exempt && r.PurgeAfter.After(now)
+	// A fingerprint-only row has no purge to bring forward: only infohashes
+	// are fanned out.
+	if a.Infohash != "" {
+		for _, r := range rows {
+			exempt = exempt || r.Exempt
+			nh.Advanced = nh.Advanced || override && !r.Exempt && r.PurgeAfter.After(now)
+		}
 	}
+	evs := pre
 	if exempt && !override {
 		nh.Exempt = true
-		return nh, nil
+		if err := insertEvents(tx, append(evs, banEvent(evAbsorbed, a))); err != nil {
+			return nh, errors.Wrap(err, "failed to journal")
+		}
+		return nh, errors.Wrap(tx.Commit(), "failed to commit")
 	}
 	nh.Overridden = exempt
-	// Deduplicate on the REPORT, not on the payload: no fingerprint here. A
-	// newly reported infohash whose payload is already blocked still gets its
-	// own row, or the audit trail loses the fact that it was reported at all.
-	// An exempt one was not blocked, whatever the cache still says.
-	if err := s.Check(a.Infohash, nil); err == nil {
+	// Deduplicate on the REPORT, not on the payload: an infohash's own key
+	// only. A newly reported infohash whose payload is already blocked still
+	// gets its own row, or the audit trail loses the fact that it was reported
+	// at all. An exempt one was not blocked, whatever the cache still says.
+	var payload []byte
+	if a.Infohash == "" {
+		payload = a.Fingerprint
+	}
+	if err := s.Check(a.Infohash, payload); err == nil {
 		nh.Existed = !exempt
 	} else if !errors.Is(err, ErrNotFound) {
 		return nh, err
+	}
+	sameKind, knownFP := a.Kind == int(pb.Kind_KIND_UNSPECIFIED), len(a.Fingerprint) == 0
+	for _, r := range rows {
+		sameKind = sameKind || r.Kind == a.Kind && r.RiskClass == a.RiskClass
+		knownFP = knownFP || bytes.Equal(r.Fingerprint, a.Fingerprint)
+	}
+	nh.Repeat = nh.Existed && sameKind && knownFP
+	nh.Escalated = nh.Existed && !nh.Repeat
+	if nh.Overridden {
+		evs = append(evs, banEvent(evOverride, a))
 	}
 	if nh.Overridden || nh.Advanced {
 		if _, err := tx.Exec(`UPDATE abuse SET exempt = false, purge_after = ? WHERE infohash = ? AND (exempt OR purge_after > ?)`,
@@ -532,11 +572,20 @@ func (s *Store) Push(ctx context.Context, a *m.Abuse, override bool) (NoticeHash
 			return nh, errors.Wrap(err, "failed to override the exemption")
 		}
 	}
-	if !nh.Existed {
+	switch {
+	case !nh.Repeat:
 		if _, err := tx.Model(a).Insert(); err != nil {
 			return nh, errors.Wrapf(err, "failed to push to db abuse=%+v", a)
 		}
 		rows = append(rows, a)
+		evs = append(evs, banEvent(evBan, a))
+	case nh.Advanced:
+		evs = append(evs, banEvent(evPurgeAdvanced, a))
+	default:
+		evs = append(evs, banEvent(evRepeat, a))
+	}
+	if err := insertEvents(tx, evs); err != nil {
+		return nh, errors.Wrap(err, "failed to journal")
 	}
 	if err := tx.Commit(); err != nil {
 		return nh, errors.Wrap(err, "failed to commit")
@@ -552,13 +601,30 @@ func (s *Store) Push(ctx context.Context, a *m.Abuse, override bool) (NoticeHash
 	return nh, nil
 }
 
+// RecordReport journals a report that bans nothing (report): its cause,
+// source and port and how many infohashes it named, never the hashes or its
+// text. Best effort: a failure is logged, and a nil store records nothing.
+func (s *Store) RecordReport(ctx context.Context, cause, source int, port string, hashes int) {
+	if s == nil || s.p == nil {
+		return
+	}
+	db := s.p.Get()
+	if db == nil {
+		return
+	}
+	if err := insertEvents(db.WithContext(ctx), []*m.BanEvent{{Action: evReport, Cause: &cause, Source: &source, Port: port, Hashes: hashes}}); err != nil {
+		log.WithError(err).Error("failed to journal a report")
+	}
+}
+
 // AddUnconfirmed stores a form notice waiting for its reporter's
-// confirmation, under the sha256 of its token, and returns when it expires.
+// confirmation, under the sha256 of its token, journals held, and returns
+// when it expires.
 // It blocks nothing: the row is not in abuse. More than confirmPerAddress
 // notices for email, or confirmPerDay in all, created in the last 24 hours is
 // ErrTooManyNotices. The table lock makes the count and the insert one step
 // across replicas, so concurrent pushes cannot all take the last slot.
-func (s *Store) AddUnconfirmed(ctx context.Context, tokenHash []byte, email string, notice []byte) (time.Time, error) {
+func (s *Store) AddUnconfirmed(ctx context.Context, tokenHash []byte, email string, notice []byte, held *m.BanEvent) (time.Time, error) {
 	db := s.p.Get()
 	if db == nil {
 		return time.Time{}, errors.New("database not initialized")
@@ -590,6 +656,9 @@ func (s *Store) AddUnconfirmed(ctx context.Context, tokenHash []byte, email stri
 	if _, err := tx.QueryOne(pg.Scan(&expires), `INSERT INTO unconfirmed_notice (token_hash, email, notice, expires_at)
 		VALUES (?, ?, ?::jsonb, now() + ? * interval '1 second') RETURNING expires_at`,
 		tokenHash, email, string(notice), confirmTTL.Seconds()); err != nil {
+		return time.Time{}, err
+	}
+	if err := insertEvents(tx, []*m.BanEvent{held}); err != nil {
 		return time.Time{}, err
 	}
 	return expires, tx.Commit()

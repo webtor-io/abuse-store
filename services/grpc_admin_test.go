@@ -116,3 +116,17 @@ func TestPublicPortLogsIgnoredPurgeNow(t *testing.T) {
 	}
 	t.Fatal("purge_now on the public port not logged")
 }
+
+// A kind is a kind of ban: on a cause that bans nothing it is refused, before
+// anything is mailed or journaled (no store or mailer here).
+func TestKindOnACauseThatDoesNotBan(t *testing.T) {
+	for _, in := range []*pb.PushRequest{
+		{Cause: pb.PushRequest_MALWARE, Kind: pb.Kind_KIND_MALWARE},
+		{Cause: pb.PushRequest_CSAM_REPORT, Kind: pb.Kind_KIND_CSAM},
+		{Cause: pb.PushRequest_QUESTION, RiskClass: "ZOOPHILIA"},
+	} {
+		if _, err := (&GRPC{admin: true}).Push(context.Background(), in); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("%v: %v, want InvalidArgument", in, err)
+		}
+	}
+}

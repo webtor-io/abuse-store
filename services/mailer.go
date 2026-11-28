@@ -95,6 +95,8 @@ type NoticeHash struct {
 	Infohash   string
 	Exempt     bool // reviewed and exempt: not stored, never purged
 	Existed    bool // already in the stoplist before this notice
+	Repeat     bool // already in the stoplist with this kind and fingerprint: no row stored
+	Escalated  bool // already in the stoplist, stored again for a new kind or fingerprint
 	Advanced   bool // purge_now replaced a purge an earlier notice scheduled
 	Overridden bool // purge_now cleared its exemption: blocked and purged
 }
@@ -113,7 +115,7 @@ func (n *Notice) AllExempt() bool {
 
 // Added reports whether the notice put a new row in, i.e. scheduled a purge.
 func (n *Notice) Added() bool {
-	return slices.ContainsFunc(n.Hashes, func(h NoticeHash) bool { return !h.Exempt && !h.Existed })
+	return slices.ContainsFunc(n.Hashes, func(h NoticeHash) bool { return !h.Exempt && (!h.Existed || h.Escalated) })
 }
 
 type View struct {
