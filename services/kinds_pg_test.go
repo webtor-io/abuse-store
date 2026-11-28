@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	m "github.com/webtor-io/abuse-store/models"
@@ -170,6 +171,37 @@ func TestPGEscalationOverPendingCopyright(t *testing.T) {
 	}
 	if _, c := e.exempt(t, hashA); c != codes.FailedPrecondition {
 		t.Fatalf("exempt: %v, want FailedPrecondition", c)
+	}
+}
+
+// A copyright report of a hash banned as CSAM is stored again under its own
+// kind, and support's letter says only that: no purge schedule, and no exempt
+// UPDATE, which would shadow the CSAM row too. A new ban's letter keeps both.
+func TestPGEscalationLetterOffersNoExemption(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	const exemptHint, schedule = "UPDATE abuse SET exempt", "waits until"
+	if _, err := e.pub.Push(context.Background(), &pb.PushRequest{Infohash: hashB, Source: pb.PushRequest_MAIL}); err != nil {
+		t.Fatal(err)
+	}
+	if l := e.sink.waitFor(t, 1).to("support@example.com"); !strings.Contains(l, exemptHint) || !strings.Contains(l, schedule) {
+		t.Fatalf("new ban's letter lacks the schedule or the exempt UPDATE:\n%s", l)
+	}
+	e.sink.reset()
+	if _, err := e.g.Push(context.Background(), &pb.PushRequest{Infohash: hashA, Kind: pb.Kind_KIND_CSAM}); err != nil {
+		t.Fatal(err)
+	}
+	e.sink.waitFor(t, 1)
+	e.sink.reset()
+	if _, err := e.pub.Push(context.Background(), &pb.PushRequest{Infohash: hashA, Source: pb.PushRequest_MAIL}); err != nil {
+		t.Fatalf("copyright over CSAM: %v, want a row of its own", err)
+	}
+	if n := len(e.rows(t, hashA)); n != 2 {
+		t.Fatalf("%d rows, want 2", n)
+	}
+	l := e.sink.waitFor(t, 1).to("support@example.com")
+	if strings.Contains(l, exemptHint) || strings.Contains(l, schedule) ||
+		!strings.Contains(l, hashA+" (already in the stoplist; stored again as COPYRIGHT)") {
+		t.Fatalf("escalation letter:\n%s", l)
 	}
 }
 
