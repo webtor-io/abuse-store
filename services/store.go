@@ -89,6 +89,10 @@ type Store struct {
 	si time.Duration
 	// pd is the purge delay; <= 0 publishes resource.banned at Push.
 	pd time.Duration
+	// prev is what blocked at the last journaled Sync (target -> effective
+	// kind; nil before the first), read at prevAt by the database's clock.
+	prev   map[string]int
+	prevAt time.Time
 }
 
 // NewStore takes NATS for the resource.banned fan-out; nil disables it.
@@ -106,22 +110,26 @@ func NewStore(c *cli.Context, b *badger.DB, p *cs.PG, n *cs.NATS) *Store {
 // keys whose rows are gone or exempt, so deleting a row or marking it exempt
 // lifts the ban at the next sync rather than at the next pod restart. A read
 // that errors returns before the prune: a partial read must never look like
-// deleted rows.
+// deleted rows. What it adds after that (the journal, the fan-out) is
+// housekeeping: a failure is logged and retried next sync, never returned,
+// since the startup Sync is fatal and the stoplist is already in place.
 func (s *Store) Sync() error {
-	pg := s.p.Get()
-	if pg == nil {
+	db := s.p.Get()
+	if db == nil {
 		return errors.New("database not initialized")
 	}
-	// Notices past their expiry, confirmed or not. Housekeeping: a failure is
-	// logged and retried next sync.
-	if _, err := pg.Exec(`DELETE FROM unconfirmed_notice WHERE expires_at <= now()`); err != nil {
-		log.WithError(err).Error("failed to drop expired unconfirmed notices")
-	}
+	s.dropExpired(db)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	log.Info("DB syncing started")
+	// By the journal's clock, before the read: journalSync looks for the
+	// events written since.
+	var at time.Time
+	if _, err := db.QueryOne(pg.Scan(&at), `SELECT clock_timestamp()`); err != nil {
+		log.WithError(err).Error("failed to read the database clock, not journaling this sync")
+	}
 	var rows []*m.Abuse
-	if err := pg.Model(&rows).Select(); err != nil {
+	if err := db.Model(&rows).Select(); err != nil {
 		return err
 	}
 	keep, synced, failed, exempt := s.load(rows)
@@ -129,9 +137,9 @@ func (s *Store) Sync() error {
 	if err != nil {
 		return errors.Wrap(err, "failed to prune cache")
 	}
-	// The fan-out is housekeeping: its failure is logged and retried next
-	// sync, never allowed to fail Sync — the startup Sync is fatal, and the
-	// stoplist itself is already in place.
+	if !at.IsZero() {
+		s.journalSync(blockingKinds(rows), at)
+	}
 	published, cleared, err := s.fanOut(blockingInfohashes(keep), dueInfohashes(rows, time.Now()))
 	if err != nil {
 		log.WithError(err).Error("failed to fan out bans")
@@ -146,6 +154,167 @@ func (s *Store) Sync() error {
 	return nil
 }
 
+// dropExpired deletes the notices past their expiry, confirmed or not, and
+// journals expired for each one never confirmed, in one transaction: if the
+// journal fails they stay for the next sync. A failure is logged.
+func (s *Store) dropExpired(db *pg.DB) {
+	err := db.RunInTransaction(context.Background(), func(tx *pg.Tx) error {
+		var gone []struct {
+			Notice      string
+			Unconfirmed bool
+		}
+		if _, err := tx.Query(&gone, `DELETE FROM unconfirmed_notice WHERE expires_at <= now()
+			RETURNING notice::text AS notice, confirmed_at IS NULL AS unconfirmed`); err != nil {
+			return err
+		}
+		var evs []*m.BanEvent
+		for _, n := range gone {
+			if !n.Unconfirmed {
+				continue
+			}
+			// As held journaled it, a notice from before kinds as Confirm
+			// would replay it; one that does not parse still counts.
+			var p pendingNotice
+			if json.Unmarshal([]byte(n.Notice), &p) != nil || p.Abuse == nil {
+				evs = append(evs, &m.BanEvent{Action: evExpired})
+				continue
+			}
+			inferKind(p.Abuse)
+			ev := noticeEvent(evExpired, p.Abuse, p.Hashes)
+			// The journal takes 32 bytes or none, and one old notice must not
+			// hold up the drop of every other.
+			if len(ev.Fingerprint) != fingerprintSize {
+				ev.Fingerprint = nil
+			}
+			evs = append(evs, ev)
+		}
+		return insertEvents(tx, evs)
+	})
+	if err != nil {
+		log.WithError(err).Error("failed to drop expired unconfirmed notices")
+	}
+}
+
+// journalLag is how far before the last read journalSync looks for the events
+// that explain a change. An RPC writes its event just before its commit, so a
+// commit the last read did not see can carry an event from just before it;
+// Exempt and Lift commit without mu, and other replicas without this one's.
+const journalLag = time.Minute
+
+// journalSync journals what started or stopped blocking since the last pass
+// with no event of the service behind it: a hand DELETE or UPDATE (vanished,
+// with the kind it had), a hand INSERT (inserted), both by actorOutside. Lift
+// and Exempt journal lift and exempt, and every ban through Push (an override,
+// a Confirm) journals ban. The first pass after a start only takes the
+// baseline. A failure is logged and the baseline kept, so the next pass
+// journals the change.
+func (s *Store) journalSync(cur map[string]int, now time.Time) {
+	if s.prev != nil {
+		if err := s.journalChanges(cur); err != nil {
+			log.WithError(err).Error("failed to journal hand edits of the stoplist")
+			return
+		}
+	}
+	s.prev, s.prevAt = cur, now
+}
+
+func (s *Store) journalChanges(cur map[string]int) error {
+	var gone, came []string
+	for k := range s.prev {
+		if _, ok := cur[k]; !ok {
+			gone = append(gone, k)
+		}
+	}
+	for k := range cur {
+		if _, ok := s.prev[k]; !ok {
+			came = append(came, k)
+		}
+	}
+	if len(gone)+len(came) == 0 {
+		return nil
+	}
+	db := s.p.Get()
+	if db == nil {
+		return errors.New("database not initialized")
+	}
+	var evs []m.BanEvent
+	if err := db.Model(&evs).Column("action", "infohash", "fingerprint").
+		Where("action IN (?)", pg.In([]string{evBan, evLift, evExempt})).
+		Where("at > ?", s.prevAt.Add(-journalLag)).Select(); err != nil {
+		return errors.Wrap(err, "failed to read the journal")
+	}
+	banned, removed := map[string]bool{}, map[string]bool{}
+	for _, ev := range evs {
+		k := targetKey(&m.Abuse{Infohash: ev.Infohash, Fingerprint: ev.Fingerprint})
+		if ev.Action == evBan {
+			banned[k] = true
+		} else {
+			removed[k] = true
+		}
+	}
+	var out []*m.BanEvent
+	for _, k := range gone {
+		if !removed[k] {
+			out = append(out, outsideEvent(evVanished, k, s.prev[k]))
+		}
+	}
+	for _, k := range came {
+		if !banned[k] {
+			out = append(out, outsideEvent(evInserted, k, cur[k]))
+		}
+	}
+	return insertEvents(db, out)
+}
+
+// outsideEvent journals a hand edit of target (a targetKey). An infohash
+// typed by hand that only looks like a fingerprint key stays an infohash: the
+// journal refuses a fingerprint of another length, and with it the batch.
+func outsideEvent(action, target string, kind int) *m.BanEvent {
+	ev := &m.BanEvent{Action: action, Kind: kind, Actor: actorOutside, Infohash: target}
+	if hx, ok := strings.CutPrefix(target, "fp:"); ok {
+		if fp, err := hex.DecodeString(hx); err == nil && len(fp) == fingerprintSize {
+			ev.Infohash, ev.Fingerprint = "", fp
+		}
+	}
+	return ev
+}
+
+// targetKey names what a row bans: its infohash, or fp:<hex> of the
+// fingerprint for a fingerprint-only row (infohash NULL or empty, both "" here).
+func targetKey(a *m.Abuse) string {
+	if a.Infohash != "" {
+		return a.Infohash
+	}
+	return "fp:" + hex.EncodeToString(a.Fingerprint)
+}
+
+// blockingKinds maps every target that blocks to its effective kind, the
+// heaviest of its rows that load caches (not exempt, not of an exempt
+// infohash). A row with no infohash and no usable fingerprint blocks nothing.
+func blockingKinds(rows []*m.Abuse) map[string]int {
+	ex := exemptHashes(rows)
+	kinds := map[string]int{}
+	for _, a := range rows {
+		if _, shadowed := ex[a.Infohash]; a.Exempt || shadowed || a.Infohash == "" && len(a.Fingerprint) != fingerprintSize {
+			continue
+		}
+		k := targetKey(a)
+		kinds[k] = int(effectiveKind(pb.Kind(kinds[k]), pb.Kind(a.Kind)))
+	}
+	return kinds
+}
+
+// exemptHashes are the infohashes an exempt row shadows.
+func exemptHashes(rows []*m.Abuse) map[string]struct{} {
+	ex := map[string]struct{}{}
+	for _, a := range rows {
+		if a.Exempt && a.Infohash != "" {
+			ex[a.Infohash] = struct{}{}
+		}
+	}
+	return ex
+}
+
 // load caches every row that blocks and returns the keys to keep. A row that
 // cannot be cached is logged and skipped rather than aborting the sync: the
 // startup Sync is fatal, so one unusable row would otherwise crash-loop the
@@ -156,12 +325,7 @@ func (s *Store) Sync() error {
 // The fingerprint arm of a row for a DIFFERENT infohash can still match the
 // exempt torrent's payload — exemption is per infohash, not per payload.
 func (s *Store) load(rows []*m.Abuse) (keep map[string]struct{}, synced, failed, exempt int) {
-	ex := map[string]struct{}{}
-	for _, a := range rows {
-		if a.Exempt && a.Infohash != "" {
-			ex[a.Infohash] = struct{}{}
-		}
-	}
+	ex := exemptHashes(rows)
 	keep = map[string]struct{}{}
 	for _, a := range rows {
 		if a.Exempt {
@@ -281,7 +445,9 @@ func (s *Store) fanOut(blocking, due map[string]struct{}) (published, cleared in
 	return published, cleared, nil
 }
 
-// publish sends resource.banned and reports whether it went out.
+// publish sends resource.banned, journals it (purge_published, best effort:
+// a failure is logged) and reports whether it went out. PublishBanned and
+// fanOut both publish here.
 func (s *Store) publish(h string) bool {
 	if s.n == nil || h == "" {
 		return false
@@ -303,6 +469,11 @@ func (s *Store) publish(h string) bool {
 		return false
 	}
 	log.WithField("infohash", h).Info("published resource.banned")
+	if db := s.p.Get(); db != nil {
+		if err := insertEvents(db, []*m.BanEvent{{Action: evPurgePublished, Infohash: h}}); err != nil {
+			log.WithError(err).WithField("infohash", h).Error("failed to journal a resource.banned publish")
+		}
+	}
 	return true
 }
 
@@ -400,7 +571,8 @@ func (s *Store) Exempt(ctx context.Context, h, actor, reason string) (int, error
 		return 0, err
 	}
 	// Also when nothing changed, so a retry repairs a failed reload.
-	return r.RowsAffected(), errors.Wrap(s.reloadCache(db), "exempted")
+	_, err = s.reloadCache(db, "")
+	return r.RowsAffected(), errors.Wrap(err, "exempted")
 }
 
 // reloadCache is the cache half of Sync on a fresh read, under mu: Exempt and
@@ -408,16 +580,31 @@ func (s *Store) Exempt(ctx context.Context, h, actor, reason string) (int, error
 // prunes first and its stale rows cannot put the target back. Deleting only
 // the target's key would leave the fingerprint of its rows blocking the
 // payload until the next sync.
-func (s *Store) reloadCache(db *pg.DB) error {
+//
+// lifted is an infohash Lift removed, or "". If it does not block after the
+// reload, its banned_published record is deleted again: that Sync may have
+// published it from its stale read and recorded it, and the record would keep
+// a later delayed ban of it from being fanned out. Reports whether it deleted
+// one, i.e. the purge went out after all.
+func (s *Store) reloadCache(db *pg.DB, lifted string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var all []*m.Abuse
 	if err := db.Model(&all).Select(); err != nil {
-		return errors.Wrap(err, "failed to reload the cache")
+		return false, errors.Wrap(err, "failed to reload the cache")
 	}
 	keep, _, _, _ := s.load(all)
-	_, err := s.prune(keep)
-	return errors.Wrap(err, "failed to prune the cache")
+	if _, err := s.prune(keep); err != nil {
+		return false, errors.Wrap(err, "failed to prune the cache")
+	}
+	if _, blocks := keep[lifted]; lifted == "" || blocks {
+		return false, nil
+	}
+	res, err := db.Exec(`DELETE FROM banned_published WHERE infohash = ?`, lifted)
+	if err != nil {
+		return false, errors.Wrap(err, "failed to forget the purge")
+	}
+	return res.RowsAffected() > 0, nil
 }
 
 // LiftTarget is what Lift removes: an infohash, or the fingerprint of a
@@ -459,7 +646,8 @@ type LiftResult struct {
 // The infohash's banned_published record goes too, in the transaction, so a
 // later ban of it is fanned out again: Sync would keep a record of a hash
 // banned again before it ran. Like Exempt, it takes mu only after the commit,
-// for the cache reload.
+// for the cache reload, which deletes the record once more if a Sync that read
+// the rows before the commit published the hash meanwhile.
 //
 // ponytail: a Push of the target that read its rows before this commit can
 // still take its report for a repeat and store nothing; an advisory lock on
@@ -546,7 +734,9 @@ func (s *Store) Lift(ctx context.Context, t LiftTarget, actor, reason string) (L
 	if err := tx.Commit(); err != nil {
 		return LiftResult{}, err
 	}
-	return r, errors.Wrap(s.reloadCache(db), "lifted")
+	purged, err := s.reloadCache(db, t.Infohash)
+	r.Purged = r.Purged || purged
+	return r, errors.Wrap(err, "lifted")
 }
 
 // prune deletes every cached key not in keep and reports how many it removed.

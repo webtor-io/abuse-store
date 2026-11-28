@@ -26,6 +26,10 @@ const (
 	evReport         = "report"
 )
 
+// actorOutside is who made a change Sync found in the table with no RPC
+// behind it (vanished, inserted): a hand edit. Never accepted from a caller.
+const actorOutside = "outside"
+
 // insertEvents journals decisions; pass the transaction that makes them.
 func insertEvents(db orm.DB, evs []*m.BanEvent) error {
 	if len(evs) == 0 {

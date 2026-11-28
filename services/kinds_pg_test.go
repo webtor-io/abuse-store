@@ -106,8 +106,8 @@ func TestPGRepeatSameKindIsAlreadyExists(t *testing.T) {
 	if n := e.count(t, `SELECT count(*) FROM abuse`); n != 1 {
 		t.Fatalf("%d rows, want 1", n)
 	}
-	if got := actions(e.journal(t)); !slices.Equal(got, []string{evBan, evRepeat}) {
-		t.Fatalf("events %v, want ban, repeat", got)
+	if got := actions(e.journal(t)); !slices.Equal(got, []string{evBan, evPurgePublished, evRepeat, evPurgePublished}) {
+		t.Fatalf("events %v, want ban, repeat, each purge published", got)
 	}
 }
 
@@ -137,8 +137,8 @@ func TestPGEscalationToCSAMPurgesAtOnce(t *testing.T) {
 		t.Fatalf("published %v", got)
 	}
 	evs := e.journal(t)
-	if got := actions(evs); !slices.Equal(got, []string{evBan, evExempt, evOverride, evBan}) {
-		t.Fatalf("events %v, want ban, exempt, override, ban", got)
+	if got := actions(evs); !slices.Equal(got, []string{evBan, evExempt, evOverride, evBan, evPurgePublished}) {
+		t.Fatalf("events %v, want ban, exempt, override, ban, purge_published", got)
 	}
 	if evs[0].Kind != int(pb.Kind_KIND_COPYRIGHT) || evs[3].Kind != int(pb.Kind_KIND_CSAM) {
 		t.Fatalf("kinds %d, %d; want copyright then CSAM", evs[0].Kind, evs[3].Kind)
@@ -165,8 +165,8 @@ func TestPGEscalationOverPendingCopyright(t *testing.T) {
 	if got := e.banned(); !slices.Equal(got, []string{hashA}) {
 		t.Fatalf("published %v", got)
 	}
-	if got := actions(e.journal(t)); !slices.Equal(got, []string{evBan, evBan}) {
-		t.Fatalf("events %v, want ban, ban", got)
+	if got := actions(e.journal(t)); !slices.Equal(got, []string{evBan, evBan, evPurgePublished}) {
+		t.Fatalf("events %v, want ban, ban, purge_published", got)
 	}
 	if _, c := e.exempt(t, hashA); c != codes.FailedPrecondition {
 		t.Fatalf("exempt: %v, want FailedPrecondition", c)
@@ -264,8 +264,8 @@ func TestPGRequireKind(t *testing.T) {
 		t.Fatalf("published %v", got)
 	}
 	evs := e.journal(t)
-	if got := actions(evs); !slices.Equal(got, []string{evBan, evPurgeAdvanced}) {
-		t.Fatalf("events %v, want ban, purge_advanced", got)
+	if got := actions(evs); !slices.Equal(got, []string{evBan, evPurgeAdvanced, evPurgePublished}) {
+		t.Fatalf("events %v, want ban, purge_advanced, purge_published", got)
 	}
 	if ev := evs[1]; ev.Actor != "owner" || ev.Reason != "owner: purge" || ev.Port != "admin" || ev.Infohash != hashB {
 		t.Fatalf("purge_advanced %+v", ev)
@@ -373,8 +373,8 @@ func TestPGPublicRepeatOfLegacyRowIsSilent(t *testing.T) {
 	if n := e.count(t, `SELECT count(*) FROM abuse`); n != 1 {
 		t.Fatalf("%d rows, want the legacy one only", n)
 	}
-	if got := actions(e.journal(t)); !slices.Equal(got, []string{evRepeat}) {
-		t.Fatalf("events %v, want repeat", got)
+	if got := actions(e.journal(t)); !slices.Equal(got, []string{evPurgePublished, evRepeat}) {
+		t.Fatalf("events %v, want the legacy row's purge_published (Sync), repeat", got)
 	}
 	if mail := e.sink.waitFor(t, 0); len(mail) != 0 {
 		t.Fatalf("%d letters for a repeat", len(mail))
@@ -405,8 +405,8 @@ func TestPGConfirmedRepeatOfLegacyRowIsSilent(t *testing.T) {
 	if n := e.count(t, `SELECT count(*) FROM abuse`); n != 2 || len(e.rows(t, hashA)) != 1 {
 		t.Fatalf("%d rows, want the legacy one and %s's", n, hashB)
 	}
-	if got := actions(e.journal(t)); !slices.Equal(got, []string{evHeld, evConfirmed, evRepeat, evBan}) {
-		t.Fatalf("events %v, want held, confirmed, repeat, ban", got)
+	if got := actions(e.journal(t)); !slices.Equal(got, []string{evPurgePublished, evHeld, evConfirmed, evRepeat, evBan}) {
+		t.Fatalf("events %v, want the legacy row's purge_published (Sync), held, confirmed, repeat, ban", got)
 	}
 }
 
