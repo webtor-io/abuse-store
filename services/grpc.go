@@ -185,6 +185,13 @@ func (s *GRPC) Push(ctx context.Context, in *pb.PushRequest) (*pb.PushReply, err
 	if bans(in.GetCause()) && infohash == "" && len(in.GetFingerprint()) != fingerprintSize {
 		return nil, status.Error(codes.InvalidArgument, "illegal content report needs an infohash or a content fingerprint")
 	}
+	fingerprint := in.GetFingerprint()
+	if len(fingerprint) != 0 && len(fingerprint) != fingerprintSize {
+		// As Store.Push drops it, but before a held notice is journaled with
+		// it (ban_event refuses it): a malformed digest matches nothing.
+		log.WithField("infohash", infohash).WithField("len", len(fingerprint)).Warn("dropping fingerprint of wrong length")
+		fingerprint = nil
+	}
 
 	email := in.GetEmail()
 	if email != "" {
@@ -207,7 +214,7 @@ func (s *GRPC) Push(ctx context.Context, in *pb.PushRequest) (*pb.PushReply, err
 		Description:  in.GetDescription(),
 		Email:        email,
 		Subject:      subject,
-		Fingerprint:  in.GetFingerprint(),
+		Fingerprint:  fingerprint,
 		Cause:        int(in.GetCause()),
 		Source:       int(in.GetSource()),
 		ReporterName: in.GetReporterName(),
@@ -281,7 +288,7 @@ func (s *GRPC) pol() *Policy {
 // forward (purge_advanced) and stores no row.
 func (s *GRPC) prepareKind(a *m.Abuse, in *pb.PushRequest, hashes []string) error {
 	p := s.pol()
-	advance := s.admin && in.GetKind() == pb.Kind_KIND_UNSPECIFIED && in.GetPurgeNow() && len(in.GetFingerprint()) == 0 &&
+	advance := s.admin && in.GetKind() == pb.Kind_KIND_UNSPECIFIED && in.GetPurgeNow() && len(a.Fingerprint) == 0 &&
 		!slices.ContainsFunc(hashes, func(h string) bool { return s.store.Check(h, nil) != nil })
 	if advance && p.RequireKind {
 		q := *p
@@ -346,14 +353,7 @@ func (s *GRPC) ban(ctx context.Context, a *m.Abuse, hashes []string, override bo
 		a.PurgeAfter = a.PurgeAfter.Add(s.store.pd)
 	}
 	for i, h := range hashes {
-		row := *a
-		row.Infohash = h
-		if i > 0 {
-			// The fingerprint is the primary torrent's payload, not the
-			// extras'.
-			row.Fingerprint = nil
-		}
-		nh, err := s.store.push(ctx, &row, override, pre)
+		nh, err := s.store.push(ctx, hashRow(a, i, h), override, pre)
 		if err != nil {
 			return nil, err
 		}
@@ -374,6 +374,17 @@ func (s *GRPC) ban(ctx context.Context, a *m.Abuse, hashes []string, override bo
 		return nil, status.Errorf(codes.AlreadyExists, "abuse notice with infoHash=%v already exists", strings.Join(hashes, ","))
 	}
 	return n, nil
+}
+
+// hashRow is a's row for hashes[i] = h. The fingerprint is the primary
+// torrent's payload, not the extras'.
+func hashRow(a *m.Abuse, i int, h string) *m.Abuse {
+	row := *a
+	row.Infohash = h
+	if i > 0 {
+		row.Fingerprint = nil
+	}
+	return &row
 }
 
 // pendingNotice is what an unconfirmed notice keeps for Confirm to replay
@@ -397,9 +408,20 @@ func (s *GRPC) askConfirmation(ctx context.Context, a *m.Abuse, hashes []string)
 	if a.Cause == int(pb.PushRequest_ILLEGAL_CONTENT) && (strings.TrimSpace(a.ReporterName) == "" || !a.GoodFaith || !a.Authorized) {
 		return nil, status.Error(codes.InvalidArgument, "a takedown notice needs the reporter's name and both statements")
 	}
-	// Nothing to confirm when every hash already blocks: AlreadyExists and no
-	// letter, as without the flag.
-	if !slices.ContainsFunc(hashes, func(h string) bool { return h == "" || s.store.Check(h, nil) != nil }) {
+	// Nothing to confirm when Push would store nothing for any hash, by its
+	// own repeat rule: AlreadyExists and no letter, as without the flag.
+	// Another kind or a new fingerprint on a blocked hash is held as usual.
+	repeat := true
+	for i, h := range hashes {
+		r, err := s.store.Repeats(ctx, hashRow(a, i, h))
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if repeat = r; !repeat {
+			break
+		}
+	}
+	if repeat {
 		return nil, status.Errorf(codes.AlreadyExists, "abuse notice with infoHash=%v already exists", strings.Join(hashes, ","))
 	}
 	// The notice id goes into the confirmation letter's subject, which must

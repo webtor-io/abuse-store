@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -203,6 +204,40 @@ func TestPGEscalationLetterOffersNoExemption(t *testing.T) {
 		!strings.Contains(l, hashA+" (already in the stoplist; stored again as COPYRIGHT)") {
 		t.Fatalf("escalation letter:\n%s", l)
 	}
+}
+
+// A ban deleted by hand still blocks from the cache until the next Sync. A
+// ban pushed again meanwhile, even without a kind, is no repeat of rows that
+// are gone: it stores a row, and the block survives the Sync. The form's
+// shortcut reads the rows too, so it holds such a notice.
+func TestPGBanAfterHandDeleteIsNoRepeat(t *testing.T) {
+	for _, purgeNow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("admin purge_now %v", purgeNow), func(t *testing.T) {
+			e := newPGEnv(t, "72h")
+			e.push(t, &pb.PushRequest{Infohash: hashA, PurgeNow: purgeNow})
+			e.exec(t, `DELETE FROM abuse WHERE infohash = ?`, hashA)
+			if c := e.push(t, &pb.PushRequest{Infohash: hashA, PurgeNow: purgeNow}); c != codes.OK {
+				t.Fatalf("re-ban %v, want OK", c)
+			}
+			if n := len(e.rows(t, hashA)); n != 1 {
+				t.Fatalf("%d rows, want 1", n)
+			}
+			e.sync(t)
+			if !blocked(t, e.s, hashA, nil) {
+				t.Fatal("the block lapsed at the Sync")
+			}
+		})
+	}
+	t.Run("form", func(t *testing.T) {
+		e := newPGEnv(t, "72h")
+		if _, err := e.pub.Push(context.Background(), takedown(hashA)); err != nil {
+			t.Fatal(err)
+		}
+		e.sink.waitFor(t, 2)
+		e.sink.reset()
+		e.exec(t, `DELETE FROM abuse WHERE infohash = ?`, hashA)
+		e.held(t, takedown(hashA))
+	})
 }
 
 // The same kind with a fingerprint the hash's rows lack: a row for it, so

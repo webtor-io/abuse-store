@@ -12,6 +12,7 @@ import (
 
 	"github.com/dgraph-io/badger/v3"
 	"github.com/go-pg/pg/v10"
+	"github.com/go-pg/pg/v10/orm"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
@@ -844,7 +845,8 @@ func (s *Store) Check(i string, fingerprint []byte) error {
 // already on one of them; otherwise it is Escalated and gets a row of its own, so the
 // heavier kind or the new fingerprint is on record and blocks. A
 // fingerprint-only ban (no infohash) dedups the same way among the
-// fingerprint-only rows of its fingerprint.
+// fingerprint-only rows of its fingerprint. The rule is decide, which Repeats
+// shares; a hash with no rows left is never a repeat.
 //
 // An override (purge_now on the admin port, or a kind always purged at once:
 // the owner's or the agents' ban) beats every exemption, set by hand or with
@@ -885,26 +887,22 @@ func (s *Store) push(ctx context.Context, a *m.Abuse, override bool, pre []*m.Ba
 	// Postgres, not the cache: an exemption set by hand must hold for the very
 	// next report, not after the next sync.
 	var rows []*m.Abuse
-	q := tx.Model(&rows).Where("infohash = ?", a.Infohash)
-	if a.Infohash == "" {
-		// Fingerprint-only rows have a NULL infohash (go-pg omits the empty
-		// string). Exemption is per infohash: these rows have none to share,
-		// and an exempt one (set by hand) blocks nothing.
-		q = tx.Model(&rows).Where("infohash IS NULL OR infohash = ''").Where("fingerprint = ?", a.Fingerprint).Where("NOT exempt")
-	}
+	q := hashRows(tx, &rows, a)
 	if override {
 		q = q.For("UPDATE")
 	}
 	if err := q.Select(); err != nil {
 		return nh, errors.Wrap(err, "failed to read the infohash's rows")
 	}
+	exempt, existed, repeat, err := s.decide(a, rows)
+	if err != nil {
+		return nh, err
+	}
 	now := time.Now()
-	exempt := false
 	// A fingerprint-only row has no purge to bring forward: only infohashes
 	// are fanned out.
 	if a.Infohash != "" {
 		for _, r := range rows {
-			exempt = exempt || r.Exempt
 			nh.Advanced = nh.Advanced || override && !r.Exempt && r.PurgeAfter.After(now)
 		}
 	}
@@ -922,29 +920,7 @@ func (s *Store) push(ctx context.Context, a *m.Abuse, override bool, pre []*m.Ba
 		return nh, nil
 	}
 	nh.Overridden = exempt
-	// Deduplicate on the REPORT, not on the payload: an infohash's own key
-	// only. A newly reported infohash whose payload is already blocked still
-	// gets its own row, or the audit trail loses the fact that it was reported
-	// at all. An exempt one was not blocked, whatever the cache still says.
-	var payload []byte
-	if a.Infohash == "" {
-		payload = a.Fingerprint
-	}
-	if err := s.Check(a.Infohash, payload); err == nil {
-		nh.Existed = !exempt
-	} else if !errors.Is(err, ErrNotFound) {
-		return nh, err
-	}
-	sameKind, knownFP := a.Kind == int(pb.Kind_KIND_UNSPECIFIED), len(a.Fingerprint) == 0
-	for _, r := range rows {
-		// An inferred kind also matches a row from before kinds (no kind, no
-		// port, not relabelled) of the same cause: the caller's repeats stay
-		// repeats. Not a kind-less admin ban, nor another cause's row.
-		sameKind = sameKind || r.Kind == a.Kind && r.RiskClass == a.RiskClass ||
-			a.KindInferred && r.Kind == int(pb.Kind_KIND_UNSPECIFIED) && r.Port == "" && !r.KindBackfilled && r.Cause == a.Cause
-		knownFP = knownFP || bytes.Equal(r.Fingerprint, a.Fingerprint)
-	}
-	nh.Repeat = nh.Existed && sameKind && knownFP
+	nh.Existed, nh.Repeat = existed, repeat
 	nh.Escalated = nh.Existed && !nh.Repeat
 	if nh.Overridden {
 		evs = append(evs, banEvent(evOverride, a))
@@ -983,6 +959,71 @@ func (s *Store) push(ctx context.Context, a *m.Abuse, override bool, pre []*m.Ba
 		}
 	}
 	return nh, nil
+}
+
+// hashRows selects the rows a report of a is decided on: its infohash's, or
+// for a fingerprint-only one the fingerprint-only rows of its fingerprint.
+// Those have a NULL infohash (go-pg omits the empty string). Exemption is per
+// infohash: they have none to share, and an exempt one (set by hand) blocks
+// nothing.
+func hashRows(db orm.DB, rows *[]*m.Abuse, a *m.Abuse) *orm.Query {
+	if a.Infohash == "" {
+		return db.Model(rows).Where("infohash IS NULL OR infohash = ''").Where("fingerprint = ?", a.Fingerprint).Where("NOT exempt")
+	}
+	return db.Model(rows).Where("infohash = ?", a.Infohash)
+}
+
+// decide is the repeat rule, Push's and Repeats': what a report a is to rows,
+// its hash's rows as hashRows reads them. exempt: an exempt row shadows its
+// infohash. existed: it blocks already (the cache) and is not exempt.
+// repeat: it existed and nothing about the report is new, so no row is
+// stored (see Push).
+func (s *Store) decide(a *m.Abuse, rows []*m.Abuse) (exempt, existed, repeat bool, err error) {
+	if a.Infohash != "" {
+		exempt = slices.ContainsFunc(rows, func(r *m.Abuse) bool { return r.Exempt })
+	}
+	// Deduplicate on the REPORT, not on the payload: an infohash's own key
+	// only. A newly reported infohash whose payload is already blocked still
+	// gets its own row, or the audit trail loses the fact that it was reported
+	// at all. An exempt one was not blocked, whatever the cache still says.
+	var payload []byte
+	if a.Infohash == "" {
+		payload = a.Fingerprint
+	}
+	if err := s.Check(a.Infohash, payload); errors.Is(err, ErrNotFound) {
+		return exempt, false, false, nil
+	} else if err != nil {
+		return exempt, false, false, err
+	}
+	sameKind, knownFP := a.Kind == int(pb.Kind_KIND_UNSPECIFIED), len(a.Fingerprint) == 0
+	for _, r := range rows {
+		// An inferred kind also matches a row from before kinds (no kind, no
+		// port, not relabelled) of the same cause: the caller's repeats stay
+		// repeats. Not a kind-less admin ban, nor another cause's row.
+		sameKind = sameKind || r.Kind == a.Kind && r.RiskClass == a.RiskClass ||
+			a.KindInferred && r.Kind == int(pb.Kind_KIND_UNSPECIFIED) && r.Port == "" && !r.KindBackfilled && r.Cause == a.Cause
+		knownFP = knownFP || bytes.Equal(r.Fingerprint, a.Fingerprint)
+	}
+	// No rows, and the cache still blocks: they were deleted by hand since
+	// the last sync, and the block lapses at the next one unless this report
+	// stores a row.
+	return exempt, !exempt, !exempt && len(rows) > 0 && sameKind && knownFP, nil
+}
+
+// Repeats reports whether Push of a, not an override, would be a repeat and
+// store nothing: decide on the rows hashRows reads, without a lock or mu, so
+// a change committed meanwhile can still make Push decide otherwise.
+func (s *Store) Repeats(ctx context.Context, a *m.Abuse) (bool, error) {
+	db := s.p.Get()
+	if db == nil {
+		return false, errors.New("database not initialized")
+	}
+	var rows []*m.Abuse
+	if err := hashRows(db.WithContext(ctx), &rows, a).Select(); err != nil {
+		return false, errors.Wrap(err, "failed to read the infohash's rows")
+	}
+	_, _, repeat, err := s.decide(a, rows)
+	return repeat, err
 }
 
 // RecordReport journals a report that bans nothing (report): its cause,
