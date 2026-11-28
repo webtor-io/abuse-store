@@ -350,3 +350,78 @@ func TestPGLiftMailsWhenTheReloadFails(t *testing.T) {
 		t.Fatalf("support letter subject %q, want the lift one", s)
 	}
 }
+
+// A lift whose rows carry no fingerprint (every form ban: the form never
+// sends one) cannot look up other bans of the same content, and says so
+// rather than "nothing else blocks it". One with a fingerprint knows.
+func TestPGLiftWithoutFingerprintSaysUnknown(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	if _, err := e.pub.Push(context.Background(), &pb.PushRequest{Infohash: hashA}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.g.Push(context.Background(), &pb.PushRequest{Infohash: hashB, Fingerprint: digest(0x4a), Kind: pb.Kind_KIND_COPYRIGHT}); err != nil {
+		t.Fatal(err)
+	}
+	e.sink.waitFor(t, 2)
+	e.sink.reset()
+	r, c := e.lift(t, &pb.LiftRequest{Infohash: hashA, Reason: "licensed"})
+	if c != codes.OK || r.GetRows() != 1 || r.GetPayloadKnown() || r.GetStillBlockedRows() != 0 {
+		t.Fatalf("lift: %v, %v; want 1 row, payload unknown", r, c)
+	}
+	if l := e.sink.waitFor(t, 1).to("support@example.com"); !strings.Contains(l, "Still blocked by its fingerprint: unknown: the removed rows carry no fingerprint") {
+		t.Fatalf("lift letter: %s", l)
+	}
+	e.sink.reset()
+	r, c = e.lift(t, &pb.LiftRequest{Infohash: hashB, Reason: "licensed"})
+	if c != codes.OK || !r.GetPayloadKnown() || r.GetStillBlockedRows() != 0 {
+		t.Fatalf("lift with a fingerprint: %v, %v; want payload known, nothing still blocking", r, c)
+	}
+	if l := e.sink.waitFor(t, 1).to("support@example.com"); !strings.Contains(l, "Still blocked by its fingerprint: no") {
+		t.Fatalf("lift letter: %s", l)
+	}
+}
+
+// An exempt hash blocks nothing: its exemption, set with Exempt or a row put
+// in by hand, is the owner's decision to keep it. Lift refuses and removes
+// nothing, so a later ordinary report is still absorbed rather than banned.
+func TestPGLiftRefusesExemptHash(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		letters int // the ban's, and Exempt's
+		exempt  func(t *testing.T, e *pgEnv)
+	}{
+		{"Exempt RPC", 2, func(t *testing.T, e *pgEnv) {
+			if rows, c := e.exempt(t, hashA); c != codes.OK || rows != 1 {
+				t.Fatalf("exempt: rows %d, %v", rows, c)
+			}
+		}},
+		{"by hand", 1, func(t *testing.T, e *pgEnv) {
+			e.exec(t, `INSERT INTO abuse (infohash, exempt) VALUES (?, true)`, hashA)
+			e.sync(t)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPGEnv(t, "72h")
+			if _, err := e.pub.Push(context.Background(), &pb.PushRequest{Infohash: hashA}); err != nil {
+				t.Fatal(err)
+			}
+			tc.exempt(t, e)
+			before := e.count(t, `SELECT count(*) FROM abuse`)
+			e.sink.waitFor(t, tc.letters)
+			e.sink.reset()
+			_, err := e.g.Lift(context.Background(), &pb.LiftRequest{Infohash: hashA, Reason: "licensed"})
+			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "exempt") {
+				t.Fatalf("lift of an exempt hash: %v, want FailedPrecondition saying it is exempt", err)
+			}
+			if n := e.count(t, `SELECT count(*) FROM abuse`); n != before {
+				t.Fatalf("%d rows, want %d: nothing removed", n, before)
+			}
+			if n := e.count(t, `SELECT count(*) FROM ban_event WHERE action = ?`, evLift); n != 0 {
+				t.Fatalf("%d lift events", n)
+			}
+			if mail := e.sink.waitFor(t, 0); len(mail) != 0 {
+				t.Fatalf("%d letters for a refused lift", len(mail))
+			}
+		})
+	}
+}

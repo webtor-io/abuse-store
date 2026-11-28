@@ -85,6 +85,11 @@ message LiftReply {
   int32 still_blocked_rows = 2;
   repeated Kind still_blocked_kinds = 3;
   bool purged = 4;
+  // The removed rows carried a fingerprint, so other bans of the same
+  // content were looked up. When false (a ban pushed without one, as every
+  // form ban is) still_blocked_rows = 0 means "unknown", not "nothing else
+  // blocks it": the content may still be banned under another infohash.
+  bool payload_known = 5;
 }
 
 // The push response message containing

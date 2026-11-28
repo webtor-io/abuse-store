@@ -195,14 +195,17 @@ func (s *Mailer) SendExemptEmail(h, reason string, rows int) error {
 
 // SendLiftEmail tells support that target (an infohash, or fp:<hex>) was
 // lifted through the admin port: how many rows went, whether its payload
-// still blocks through other bans and of what kinds, and whether its data was
-// already purged.
+// still blocks through other bans and of what kinds (or that the rows had no
+// fingerprint to look that up by), and whether its data was already purged.
 func (s *Mailer) SendLiftEmail(target, actor, reason string, r LiftResult) error {
 	if actor == "" {
 		actor = "not stated"
 	}
 	still := "no: no other ban has its fingerprint"
-	if r.StillBlockedRows > 0 {
+	switch {
+	case !r.PayloadKnown:
+		still = "unknown: the removed rows carry no fingerprint, so other bans of the same content cannot be looked up here"
+	case r.StillBlockedRows > 0:
 		var kinds []string
 		for _, k := range r.StillBlockedKinds {
 			kinds = append(kinds, strings.TrimPrefix(pb.Kind(k).String(), "KIND_"))

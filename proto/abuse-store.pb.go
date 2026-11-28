@@ -525,8 +525,13 @@ type LiftReply struct {
 	StillBlockedRows  int32  `protobuf:"varint,2,opt,name=still_blocked_rows,json=stillBlockedRows,proto3" json:"still_blocked_rows,omitempty"`
 	StillBlockedKinds []Kind `protobuf:"varint,3,rep,packed,name=still_blocked_kinds,json=stillBlockedKinds,proto3,enum=Kind" json:"still_blocked_kinds,omitempty"`
 	Purged            bool   `protobuf:"varint,4,opt,name=purged,proto3" json:"purged,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// The removed rows carried a fingerprint, so other bans of the same
+	// content were looked up. When false (a ban pushed without one, as every
+	// form ban is) still_blocked_rows = 0 means "unknown", not "nothing else
+	// blocks it": the content may still be banned under another infohash.
+	PayloadKnown  bool `protobuf:"varint,5,opt,name=payload_known,json=payloadKnown,proto3" json:"payload_known,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *LiftReply) Reset() {
@@ -583,6 +588,13 @@ func (x *LiftReply) GetStillBlockedKinds() []Kind {
 func (x *LiftReply) GetPurged() bool {
 	if x != nil {
 		return x.Purged
+	}
+	return false
+}
+
+func (x *LiftReply) GetPayloadKnown() bool {
+	if x != nil {
+		return x.PayloadKnown
 	}
 	return false
 }
@@ -970,12 +982,13 @@ const file_proto_abuse_store_proto_rawDesc = "" +
 	"\binfohash\x18\x01 \x01(\tR\binfohash\x12 \n" +
 	"\vfingerprint\x18\x02 \x01(\fR\vfingerprint\x12\x16\n" +
 	"\x06reason\x18\x03 \x01(\tR\x06reason\x12\x14\n" +
-	"\x05actor\x18\x04 \x01(\tR\x05actor\"\x9c\x01\n" +
+	"\x05actor\x18\x04 \x01(\tR\x05actor\"\xc1\x01\n" +
 	"\tLiftReply\x12\x12\n" +
 	"\x04rows\x18\x01 \x01(\x05R\x04rows\x12,\n" +
 	"\x12still_blocked_rows\x18\x02 \x01(\x05R\x10stillBlockedRows\x125\n" +
 	"\x13still_blocked_kinds\x18\x03 \x03(\x0e2\x05.KindR\x11stillBlockedKinds\x12\x16\n" +
-	"\x06purged\x18\x04 \x01(\bR\x06purged\"8\n" +
+	"\x06purged\x18\x04 \x01(\bR\x06purged\x12#\n" +
+	"\rpayload_known\x18\x05 \x01(\bR\fpayloadKnown\"8\n" +
 	"\tPushReply\x12+\n" +
 	"\x11confirmation_sent\x18\x01 \x01(\bR\x10confirmationSent\"\xe7\x05\n" +
 	"\vPushRequest\x12\x1b\n" +

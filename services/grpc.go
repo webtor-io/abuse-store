@@ -591,8 +591,9 @@ func (s *GRPC) Exempt(ctx context.Context, in *pb.ExemptRequest) (*pb.ExemptRepl
 
 // Lift removes a ban outright (Store.Lift), on the admin port only: the
 // public one answers Unimplemented. It names exactly one target, an infohash
-// or the fingerprint of a fingerprint-only ban, and a reason. Every lift is
-// mailed to support, with what still blocks the payload.
+// or the fingerprint of a fingerprint-only ban, and a reason; an exempt
+// infohash is FailedPrecondition. Every lift is mailed to support, with what
+// still blocks the payload, or that it could not be looked up.
 func (s *GRPC) Lift(ctx context.Context, in *pb.LiftRequest) (*pb.LiftReply, error) {
 	if !s.admin {
 		return s.UnimplementedAbuseStoreServer.Lift(ctx, in)
@@ -631,6 +632,9 @@ func (s *GRPC) Lift(ctx context.Context, in *pb.LiftRequest) (*pb.LiftReply, err
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return nil, status.Errorf(codes.NotFound, "no abuse rows for %v", target)
+	case errors.Is(err, ErrLiftExempt):
+		l.Warn("lift refused: the infohash is exempt")
+		return nil, status.Errorf(codes.FailedPrecondition, "%v is exempt (an owner decision) and blocks nothing; nothing was lifted", target)
 	case errors.Is(err, ErrLiftRaced):
 		l.Warn("lift refused: a ban landed meanwhile")
 		return nil, status.Errorf(codes.Aborted, "a ban of %v landed while lifting it; nothing was lifted, look again and retry", target)
@@ -638,8 +642,9 @@ func (s *GRPC) Lift(ctx context.Context, in *pb.LiftRequest) (*pb.LiftReply, err
 		l.WithError(err).Error("failed to lift")
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	l.WithField("rows", r.Rows).WithField("still_blocked_rows", r.StillBlockedRows).WithField("purged", r.Purged).Info("ban lifted")
-	reply := &pb.LiftReply{Rows: int32(r.Rows), StillBlockedRows: int32(r.StillBlockedRows), Purged: r.Purged}
+	l.WithField("rows", r.Rows).WithField("still_blocked_rows", r.StillBlockedRows).WithField("payload_known", r.PayloadKnown).
+		WithField("purged", r.Purged).Info("ban lifted")
+	reply := &pb.LiftReply{Rows: int32(r.Rows), StillBlockedRows: int32(r.StillBlockedRows), Purged: r.Purged, PayloadKnown: r.PayloadKnown}
 	for _, k := range r.StillBlockedKinds {
 		reply.StillBlockedKinds = append(reply.StillBlockedKinds, pb.Kind(k))
 	}

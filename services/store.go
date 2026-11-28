@@ -35,6 +35,9 @@ var (
 	// ErrLiftRaced is Lift finding a ban of its target that landed while it
 	// ran: nothing is lifted, so the caller sees the new ban before deciding.
 	ErrLiftRaced = errors.New("store: a ban of the target landed while lifting it")
+	// ErrLiftExempt is Lift refusing an exempt infohash: it blocks nothing,
+	// and removing its rows would erase the owner's decision to keep it.
+	ErrLiftExempt = errors.New("store: the infohash is exempt and blocks nothing")
 	// ErrTooManyNotices is AddUnconfirmed over one of its limits.
 	ErrTooManyNotices = errors.New("store: too many unconfirmed notices")
 	// ErrNoticeConfirmed and ErrNoticeExpired are Confirm on a token that
@@ -430,9 +433,12 @@ type LiftResult struct {
 	Rows int
 	// StillBlockedRows are rows of other targets that still block the
 	// payload through a fingerprint of the removed rows; StillBlockedKinds
-	// their kinds, heaviest first.
+	// their kinds, heaviest first. Looked up only when PayloadKnown: the
+	// removed rows carried a fingerprint. Without one (every form ban) 0 is
+	// "unknown", not "nothing else blocks it".
 	StillBlockedRows  int
 	StillBlockedKinds []int
+	PayloadKnown      bool
 	// Purged: resource.banned had gone out for the infohash; its data does
 	// not come back.
 	Purged bool
@@ -442,9 +448,13 @@ type LiftResult struct {
 // and journals it (lift) in the same transaction. By infohash it deletes the
 // infohash's rows; by fingerprint the fingerprint-only rows of it. Rows of
 // other infohashes with the same fingerprint are other reports of the same
-// payload and are left alone, but counted in the result, so a lift is never
-// silent about what still blocks. A ban of the target that landed while it
-// ran is ErrLiftRaced and nothing is lifted; no rows is ErrNotFound.
+// payload and are left alone, but counted in the result when the removed
+// rows carried a fingerprint to look them up by (PayloadKnown). An exempt
+// infohash (any exempt row shadows them all) blocks nothing and is
+// ErrLiftExempt: its exemption is the owner's decision to keep it, and with
+// its rows gone the next ordinary report would ban and purge it. A ban of the
+// target that landed while it ran is ErrLiftRaced; either way nothing is
+// lifted. No rows is ErrNotFound.
 //
 // The infohash's banned_published record goes too, in the transaction, so a
 // later ban of it is fanned out again: Sync would keep a record of a hash
@@ -476,11 +486,16 @@ func (s *Store) Lift(ctx context.Context, t LiftTarget, actor, reason string) (L
 	// Only the columns read below: a column a later migration adds must not
 	// break this image.
 	var rows []*m.Abuse
-	if _, err := tx.Query(&rows, `DELETE FROM abuse WHERE `+where+` RETURNING abuse_id, fingerprint, kind`, arg); err != nil {
+	if _, err := tx.Query(&rows, `DELETE FROM abuse WHERE `+where+` RETURNING abuse_id, fingerprint, kind, exempt`, arg); err != nil {
 		return LiftResult{}, errors.Wrap(err, "failed to delete the rows")
 	}
 	if len(rows) == 0 {
 		return LiftResult{}, ErrNotFound
+	}
+	// Rolled back. Fingerprint-only rows share no infohash: an exempt one
+	// shadows nothing, and removing it changes nothing a report would meet.
+	if t.Infohash != "" && slices.ContainsFunc(rows, func(a *m.Abuse) bool { return a.Exempt }) {
+		return LiftResult{}, ErrLiftExempt
 	}
 	// A row committed while the delete waited on a row lock is not in its
 	// snapshot; this statement's is newer.
@@ -507,7 +522,8 @@ func (s *Store) Lift(ctx context.Context, t LiftTarget, actor, reason string) (L
 			fps = append(fps, a.Fingerprint)
 		}
 	}
-	if len(fps) > 0 {
+	r.PayloadKnown = len(fps) > 0
+	if r.PayloadKnown {
 		// The rows load caches the fingerprint of: not exempt, and not of an
 		// exempt infohash. An exempt fingerprint-only row shadows nothing.
 		var kinds []int
