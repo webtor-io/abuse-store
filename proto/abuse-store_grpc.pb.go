@@ -46,8 +46,10 @@ type AbuseStoreClient interface {
 	// Once confirmed, the notice is stored and mailed like any other Push.
 	// Served on both ports: the token is the credential.
 	Confirm(ctx context.Context, in *ConfirmRequest, opts ...grpc.CallOption) (*ConfirmReply, error)
-	// Lifts a ban: removes the hash (and its fingerprint) from the blocklist.
-	// Served on the admin port only.
+	// Lifts a ban: removes the rows of one infohash, or the fingerprint-only
+	// rows of one fingerprint. Rows of other infohashes with the same
+	// fingerprint are left alone and counted in the reply. Served on the admin
+	// port only.
 	Lift(ctx context.Context, in *LiftRequest, opts ...grpc.CallOption) (*LiftReply, error)
 }
 
@@ -129,8 +131,10 @@ type AbuseStoreServer interface {
 	// Once confirmed, the notice is stored and mailed like any other Push.
 	// Served on both ports: the token is the credential.
 	Confirm(context.Context, *ConfirmRequest) (*ConfirmReply, error)
-	// Lifts a ban: removes the hash (and its fingerprint) from the blocklist.
-	// Served on the admin port only.
+	// Lifts a ban: removes the rows of one infohash, or the fingerprint-only
+	// rows of one fingerprint. Rows of other infohashes with the same
+	// fingerprint are left alone and counted in the reply. Served on the admin
+	// port only.
 	Lift(context.Context, *LiftRequest) (*LiftReply, error)
 	mustEmbedUnimplementedAbuseStoreServer()
 }
