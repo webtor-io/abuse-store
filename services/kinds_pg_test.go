@@ -137,11 +137,11 @@ func TestPGEscalationToCSAMPurgesAtOnce(t *testing.T) {
 		t.Fatalf("published %v", got)
 	}
 	evs := e.journal(t)
-	if got := actions(evs); !slices.Equal(got, []string{evBan, evOverride, evBan}) {
-		t.Fatalf("events %v, want ban, override, ban", got)
+	if got := actions(evs); !slices.Equal(got, []string{evBan, evExempt, evOverride, evBan}) {
+		t.Fatalf("events %v, want ban, exempt, override, ban", got)
 	}
-	if evs[0].Kind != int(pb.Kind_KIND_COPYRIGHT) || evs[2].Kind != int(pb.Kind_KIND_CSAM) {
-		t.Fatalf("kinds %d, %d; want copyright then CSAM", evs[0].Kind, evs[2].Kind)
+	if evs[0].Kind != int(pb.Kind_KIND_COPYRIGHT) || evs[3].Kind != int(pb.Kind_KIND_CSAM) {
+		t.Fatalf("kinds %d, %d; want copyright then CSAM", evs[0].Kind, evs[3].Kind)
 	}
 }
 
@@ -437,6 +437,36 @@ func TestPGInferredKindMatchesOnlyRowsFromBeforeKinds(t *testing.T) {
 			rows := e.rows(t, hashA)
 			if len(rows) != 2 || rows[1].Kind != int(tc.kind) {
 				t.Fatalf("rows %+v, want the old one and a %v one", rows, tc.kind)
+			}
+		})
+	}
+}
+
+// Only a ban the public port could take tells its reporter: the admin-only
+// kinds are the owner's and the agents' bans, and their letter goes to
+// support alone. Without a kind, as before kinds.
+func TestPGReporterIsNotMailedForAdminOnlyKinds(t *testing.T) {
+	for _, tc := range []struct {
+		in      *pb.PushRequest
+		letters int
+	}{
+		{&pb.PushRequest{Kind: pb.Kind_KIND_CSAM}, 1},
+		{&pb.PushRequest{Kind: pb.Kind_KIND_RISK_CLASS, RiskClass: "ZOOPHILIA"}, 1},
+		{&pb.PushRequest{Kind: pb.Kind_KIND_MALWARE}, 1},
+		{&pb.PushRequest{Kind: pb.Kind_KIND_OTHER, Work: "spam"}, 1},
+		{&pb.PushRequest{Kind: pb.Kind_KIND_COPYRIGHT}, 2},
+		{&pb.PushRequest{Kind: pb.Kind_KIND_INTIMATE_IMAGE, Cause: pb.PushRequest_INTIMATE_IMAGE}, 2},
+		{&pb.PushRequest{}, 2},
+	} {
+		t.Run(tc.in.GetKind().String(), func(t *testing.T) {
+			e := newPGEnv(t, "72h")
+			tc.in.Infohash, tc.in.Email = hashA, reporter
+			if _, err := e.g.Push(context.Background(), tc.in); err != nil {
+				t.Fatal(err)
+			}
+			mail := e.sink.waitFor(t, tc.letters)
+			if len(mail) != tc.letters || mail.to("support@example.com") == "" || (mail.to(reporter) != "") != (tc.letters == 2) {
+				t.Fatalf("%d letters, want %d (support's, and the reporter's: %v)", len(mail), tc.letters, tc.letters == 2)
 			}
 		})
 	}

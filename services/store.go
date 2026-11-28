@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,12 @@ var (
 	ErrNotFound = errors.New("store: abuse not found")
 	// ErrPurgeDue is Exempt refusing an infohash outside its review window.
 	ErrPurgeDue = errors.New("store: purge due, not in the review window")
+	// ErrNotExemptable is Exempt refusing an infohash with a CSAM or
+	// risk-class ban: those are lifted, never exempted.
+	ErrNotExemptable = errors.New("store: a CSAM or risk-class ban cannot be exempted")
+	// ErrLiftRaced is Lift finding a ban of its target that landed while it
+	// ran: nothing is lifted, so the caller sees the new ban before deciding.
+	ErrLiftRaced = errors.New("store: a ban of the target landed while lifting it")
 	// ErrTooManyNotices is AddUnconfirmed over one of its limits.
 	ErrTooManyNotices = errors.New("store: too many unconfirmed notices")
 	// ErrNoticeConfirmed and ErrNoticeExpired are Confirm on a token that
@@ -298,10 +305,12 @@ func (s *Store) publish(h string) bool {
 
 // Exempt sets exempt on the rows of h it read and lifts its block at once, but
 // only while the ban is in its review window: h has rows, and every non-exempt
-// one has a purge_after still ahead. An immediate purge (purge_now: the
-// agents' bans), a row from before the delay (NULL) or a purge already due is
-// ErrPurgeDue, left to a hand UPDATE in Postgres, and so is a due row that
-// landed after the read; no rows is ErrNotFound.
+// one has a purge_after still ahead. A CSAM or risk-class row is
+// ErrNotExemptable, whatever its window: Lift removes those. An immediate
+// purge (purge_now), a row from before the delay (NULL) or a purge already
+// due is ErrPurgeDue, left to a hand UPDATE in Postgres, and so is a due row
+// that landed after the read; no rows is ErrNotFound. An exemption that
+// changed rows is journaled (exempt) with actor and reason before the commit.
 // Returns the rows changed, 0 when h was already exempt. ctx bounds the
 // transaction, so a caller that gave up is not exempted later, when a row
 // lock it waited on is released.
@@ -311,7 +320,7 @@ func (s *Store) publish(h string) bool {
 // prune is done, so the reload runs after it on a fresh read and the stale
 // rows cannot put h back. Waiting on a row lock while holding mu would stall
 // every Push and Sync on the replica until that lock is released.
-func (s *Store) Exempt(ctx context.Context, h string) (int, error) {
+func (s *Store) Exempt(ctx context.Context, h, actor, reason string) (int, error) {
 	db := s.p.Get()
 	if db == nil {
 		return 0, errors.New("database not initialized")
@@ -331,6 +340,9 @@ func (s *Store) Exempt(ctx context.Context, h string) (int, error) {
 	if len(rows) == 0 {
 		return 0, ErrNotFound
 	}
+	if slices.ContainsFunc(rows, func(a *m.Abuse) bool { return !a.Exempt && !exemptable(pb.Kind(a.Kind)) }) {
+		return 0, ErrNotExemptable
+	}
 	// The rule of dueInfohashes, by the later of two clocks: ours, and the
 	// database's for a row it timestamped (a hand INSERT with now()). With
 	// only ours, a database clock a few ms ahead made a just-written immediate
@@ -344,9 +356,13 @@ func (s *Store) Exempt(ctx context.Context, h string) (int, error) {
 		now = dbNow
 	}
 	ids := make([]string, 0, len(rows))
+	kind := pb.Kind_KIND_UNSPECIFIED
 	for _, a := range rows {
 		if !a.Exempt && !a.PurgeAfter.After(now) {
 			return 0, ErrPurgeDue
+		}
+		if !a.Exempt {
+			kind = effectiveKind(kind, pb.Kind(a.Kind))
 		}
 		ids = append(ids, a.ID.String())
 	}
@@ -371,23 +387,150 @@ func (s *Store) Exempt(ctx context.Context, h string) (int, error) {
 	if due > 0 {
 		return 0, ErrPurgeDue
 	}
+	if r.RowsAffected() > 0 {
+		if err := insertEvents(tx, []*m.BanEvent{{Action: evExempt, Infohash: h, Kind: int(kind),
+			Actor: actor, Port: portAdmin, Reason: reason}}); err != nil {
+			return 0, errors.Wrap(err, "failed to journal")
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	// Also when nothing changed, so a retry repairs a failed reload.
+	return r.RowsAffected(), errors.Wrap(s.reloadCache(db), "exempted")
+}
+
+// reloadCache is the cache half of Sync on a fresh read, under mu: Exempt and
+// Lift run it after their commit, so a Sync that read the table before it
+// prunes first and its stale rows cannot put the target back. Deleting only
+// the target's key would leave the fingerprint of its rows blocking the
+// payload until the next sync.
+func (s *Store) reloadCache(db *pg.DB) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// The cache half of Sync on a fresh read, also when nothing changed, so a
-	// retry repairs a failed one. Deleting only h's key would leave the
-	// fingerprint of its row blocking the payload until the next sync.
 	var all []*m.Abuse
 	if err := db.Model(&all).Select(); err != nil {
-		return r.RowsAffected(), errors.Wrap(err, "exempted, but failed to reload the cache")
+		return errors.Wrap(err, "failed to reload the cache")
 	}
 	keep, _, _, _ := s.load(all)
-	if _, err := s.prune(keep); err != nil {
-		return r.RowsAffected(), errors.Wrap(err, "exempted, but failed to prune the cache")
+	_, err := s.prune(keep)
+	return errors.Wrap(err, "failed to prune the cache")
+}
+
+// LiftTarget is what Lift removes: an infohash, or the fingerprint of a
+// fingerprint-only ban. Exactly one.
+type LiftTarget struct {
+	Infohash    string
+	Fingerprint []byte
+}
+
+// LiftResult is what Lift did, and what it left blocking.
+type LiftResult struct {
+	// Rows removed.
+	Rows int
+	// StillBlockedRows are rows of other targets that still block the
+	// payload through a fingerprint of the removed rows; StillBlockedKinds
+	// their kinds, heaviest first.
+	StillBlockedRows  int
+	StillBlockedKinds []int
+	// Purged: resource.banned had gone out for the infohash; its data does
+	// not come back.
+	Purged bool
+}
+
+// Lift removes a ban outright, in any window and of any kind, CSAM included,
+// and journals it (lift) in the same transaction. By infohash it deletes the
+// infohash's rows; by fingerprint the fingerprint-only rows of it. Rows of
+// other infohashes with the same fingerprint are other reports of the same
+// payload and are left alone, but counted in the result, so a lift is never
+// silent about what still blocks. A ban of the target that landed while it
+// ran is ErrLiftRaced and nothing is lifted; no rows is ErrNotFound.
+//
+// The infohash's banned_published record goes too, in the transaction, so a
+// later ban of it is fanned out again: Sync would keep a record of a hash
+// banned again before it ran. Like Exempt, it takes mu only after the commit,
+// for the cache reload.
+//
+// ponytail: a Push of the target that read its rows before this commit can
+// still take its report for a repeat and store nothing; an advisory lock on
+// the target, taken by every writer, would close it.
+func (s *Store) Lift(ctx context.Context, t LiftTarget, actor, reason string) (LiftResult, error) {
+	if (t.Infohash == "") == (len(t.Fingerprint) == 0) {
+		return LiftResult{}, errors.New("store: a lift names exactly one of an infohash and a fingerprint")
 	}
-	return r.RowsAffected(), nil
+	db := s.p.Get()
+	if db == nil {
+		return LiftResult{}, errors.New("database not initialized")
+	}
+	tx, err := db.BeginContext(ctx)
+	if err != nil {
+		return LiftResult{}, err
+	}
+	defer func() { _ = tx.Close() }()
+	// Fingerprint-only rows have a NULL infohash (go-pg omits the empty
+	// string), or an empty one put in by hand.
+	where, arg := "infohash = ?", any(t.Infohash)
+	if t.Infohash == "" {
+		where, arg = "(infohash IS NULL OR infohash = '') AND fingerprint = ?", t.Fingerprint
+	}
+	// Only the columns read below: a column a later migration adds must not
+	// break this image.
+	var rows []*m.Abuse
+	if _, err := tx.Query(&rows, `DELETE FROM abuse WHERE `+where+` RETURNING abuse_id, fingerprint, kind`, arg); err != nil {
+		return LiftResult{}, errors.Wrap(err, "failed to delete the rows")
+	}
+	if len(rows) == 0 {
+		return LiftResult{}, ErrNotFound
+	}
+	// A row committed while the delete waited on a row lock is not in its
+	// snapshot; this statement's is newer.
+	var landed int
+	if _, err := tx.QueryOne(pg.Scan(&landed), `SELECT count(*) FROM abuse WHERE `+where, arg); err != nil {
+		return LiftResult{}, err
+	}
+	if landed > 0 {
+		return LiftResult{}, ErrLiftRaced
+	}
+	r := LiftResult{Rows: len(rows)}
+	if t.Infohash != "" {
+		res, err := tx.Exec(`DELETE FROM banned_published WHERE infohash = ?`, t.Infohash)
+		if err != nil {
+			return LiftResult{}, errors.Wrap(err, "failed to forget the purge")
+		}
+		r.Purged = res.RowsAffected() > 0
+	}
+	kind := pb.Kind_KIND_UNSPECIFIED
+	var fps [][]byte
+	for _, a := range rows {
+		kind = effectiveKind(kind, pb.Kind(a.Kind))
+		if len(a.Fingerprint) == fingerprintSize {
+			fps = append(fps, a.Fingerprint)
+		}
+	}
+	if len(fps) > 0 {
+		// The rows load caches the fingerprint of: not exempt, and not of an
+		// exempt infohash. An exempt fingerprint-only row shadows nothing.
+		var kinds []int
+		if _, err := tx.Query(&kinds, `SELECT a.kind FROM abuse a WHERE a.fingerprint = ANY(?::bytea[]) AND NOT a.exempt
+			AND NOT EXISTS (SELECT 1 FROM abuse x WHERE x.exempt AND x.infohash = a.infohash AND x.infohash <> '')`, pg.Array(fps)); err != nil {
+			return LiftResult{}, errors.Wrap(err, "failed to read what still blocks the payload")
+		}
+		r.StillBlockedRows = len(kinds)
+		for _, k := range kinds {
+			if !slices.Contains(r.StillBlockedKinds, k) {
+				r.StillBlockedKinds = append(r.StillBlockedKinds, k)
+			}
+		}
+		slices.SortFunc(r.StillBlockedKinds, func(a, b int) int { return severity(pb.Kind(b)) - severity(pb.Kind(a)) })
+	}
+	if err := insertEvents(tx, []*m.BanEvent{{Action: evLift, Infohash: t.Infohash, Fingerprint: t.Fingerprint,
+		Kind: int(kind), Actor: actor, Port: portAdmin, Reason: reason}}); err != nil {
+		return LiftResult{}, errors.Wrap(err, "failed to journal")
+	}
+	if err := tx.Commit(); err != nil {
+		return LiftResult{}, err
+	}
+	return r, errors.Wrap(s.reloadCache(db), "lifted")
 }
 
 // prune deletes every cached key not in keep and reports how many it removed.

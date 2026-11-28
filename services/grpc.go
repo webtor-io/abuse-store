@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -509,10 +510,12 @@ func oneLine(v string) string {
 }
 
 // notify mails the reporter (when they left an address; never for a CSAM
-// report) and support, once per notice whatever the number of infohashes.
+// report, nor for a kind the public port does not take: those are the
+// owner's and the agents' bans, with no reporter outside to tell) and
+// support, once per notice whatever the number of infohashes.
 // Best effort: failures are logged and never fail the RPC.
 func (s *GRPC) notify(n *Notice) {
-	if n.Abuse.Email != "" && n.Abuse.Cause != int(pb.PushRequest_CSAM_REPORT) {
+	if n.Abuse.Email != "" && n.Abuse.Cause != int(pb.PushRequest_CSAM_REPORT) && publicKind(pb.Kind(n.Abuse.Kind)) {
 		go func() {
 			if err := s.mailer.SendUserEmail(n); err != nil {
 				log.WithError(err).Error("failed to send user email")
@@ -541,8 +544,9 @@ func (s *GRPC) Check(_ context.Context, in *pb.CheckRequest) (*pb.CheckReply, er
 }
 
 // Exempt lifts a ban still in its review window (Store.Exempt), on the admin
-// port only: the public one answers Unimplemented. An immediate purge or a
-// purge already due is FailedPrecondition, and is exempted by hand. Every
+// port only: the public one answers Unimplemented. A CSAM or risk-class ban
+// is FailedPrecondition, to be lifted instead; an immediate purge or a purge
+// already due is FailedPrecondition, and is exempted by hand. Every
 // exemption is mailed to support with its reason.
 func (s *GRPC) Exempt(ctx context.Context, in *pb.ExemptRequest) (*pb.ExemptReply, error) {
 	if !s.admin {
@@ -552,13 +556,18 @@ func (s *GRPC) Exempt(ctx context.Context, in *pb.ExemptRequest) (*pb.ExemptRepl
 	if !infohashRe.MatchString(h) {
 		return nil, status.Error(codes.InvalidArgument, "wrong infohash")
 	}
-	l := log.WithField("infohash", h).WithField("reason", in.GetReason())
-	n, err := s.store.Exempt(ctx, h)
+	actor, err := s.pol().Actor(in.GetActor(), true, 0)
+	if err != nil {
+		return nil, err
+	}
+	reason := oneLine(in.GetReason())
+	l := log.WithField("infohash", h).WithField("reason", reason).WithField("actor", actor)
+	n, err := s.store.Exempt(ctx, h, actor, reason)
 	// Rows changed means the UPDATE committed: support hears of it even when
 	// the cache reload after it failed and the call returns that error.
 	if n > 0 {
 		go func() {
-			if err := s.mailer.SendExemptEmail(h, oneLine(in.GetReason()), n); err != nil {
+			if err := s.mailer.SendExemptEmail(h, reason, n); err != nil {
 				log.WithError(err).Error("failed to send exempt email")
 			}
 		}()
@@ -566,6 +575,9 @@ func (s *GRPC) Exempt(ctx context.Context, in *pb.ExemptRequest) (*pb.ExemptRepl
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return nil, status.Errorf(codes.NotFound, "no abuse rows for infohash=%v", h)
+	case errors.Is(err, ErrNotExemptable):
+		l.Warn("exempt refused: a CSAM or risk-class ban")
+		return nil, status.Errorf(codes.FailedPrecondition, "infohash=%v has a CSAM or risk-class ban, which is never exempted; lift it instead", h)
 	case errors.Is(err, ErrPurgeDue):
 		l.Warn("exempt refused: not in the review window")
 		return nil, status.Errorf(codes.FailedPrecondition, "infohash=%v is not in its review window (immediate purge, row from before the delay, or purge due); exempt it in the database by hand", h)
@@ -575,6 +587,63 @@ func (s *GRPC) Exempt(ctx context.Context, in *pb.ExemptRequest) (*pb.ExemptRepl
 	}
 	l.WithField("rows", n).Info("infohash exempted")
 	return &pb.ExemptReply{Rows: int32(n)}, nil
+}
+
+// Lift removes a ban outright (Store.Lift), on the admin port only: the
+// public one answers Unimplemented. It names exactly one target, an infohash
+// or the fingerprint of a fingerprint-only ban, and a reason. Every lift is
+// mailed to support, with what still blocks the payload.
+func (s *GRPC) Lift(ctx context.Context, in *pb.LiftRequest) (*pb.LiftReply, error) {
+	if !s.admin {
+		return s.UnimplementedAbuseStoreServer.Lift(ctx, in)
+	}
+	h, fp := normalizeInfohash(in.GetInfohash()), in.GetFingerprint()
+	if (h == "") == (len(fp) == 0) {
+		return nil, status.Error(codes.InvalidArgument, "name exactly one of infohash and fingerprint")
+	}
+	target := h
+	switch {
+	case h != "" && !infohashRe.MatchString(h):
+		return nil, status.Error(codes.InvalidArgument, "wrong infohash")
+	case h == "" && len(fp) != fingerprintSize:
+		return nil, status.Error(codes.InvalidArgument, "wrong fingerprint")
+	case h == "":
+		target = "fp:" + hex.EncodeToString(fp)
+	}
+	reason := strings.TrimSpace(oneLine(in.GetReason()))
+	if reason == "" {
+		return nil, status.Error(codes.InvalidArgument, "a lift needs a reason")
+	}
+	actor, err := s.pol().Actor(in.GetActor(), true, 0)
+	if err != nil {
+		return nil, err
+	}
+	l := log.WithField("target", target).WithField("reason", reason).WithField("actor", actor)
+	r, err := s.store.Lift(ctx, LiftTarget{Infohash: h, Fingerprint: fp}, actor, reason)
+	// Rows means the delete committed, as with Exempt.
+	if r.Rows > 0 {
+		go func() {
+			if err := s.mailer.SendLiftEmail(target, actor, reason, r); err != nil {
+				log.WithError(err).Error("failed to send lift email")
+			}
+		}()
+	}
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return nil, status.Errorf(codes.NotFound, "no abuse rows for %v", target)
+	case errors.Is(err, ErrLiftRaced):
+		l.Warn("lift refused: a ban landed meanwhile")
+		return nil, status.Errorf(codes.Aborted, "a ban of %v landed while lifting it; nothing was lifted, look again and retry", target)
+	case err != nil:
+		l.WithError(err).Error("failed to lift")
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	l.WithField("rows", r.Rows).WithField("still_blocked_rows", r.StillBlockedRows).WithField("purged", r.Purged).Info("ban lifted")
+	reply := &pb.LiftReply{Rows: int32(r.Rows), StillBlockedRows: int32(r.StillBlockedRows), Purged: r.Purged}
+	for _, k := range r.StillBlockedKinds {
+		reply.StillBlockedKinds = append(reply.StillBlockedKinds, pb.Kind(k))
+	}
+	return reply, nil
 }
 
 // Close drains in-flight RPCs before returning.

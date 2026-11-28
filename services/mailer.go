@@ -193,6 +193,37 @@ func (s *Mailer) SendExemptEmail(h, reason string, rows int) error {
 	return nil
 }
 
+// SendLiftEmail tells support that target (an infohash, or fp:<hex>) was
+// lifted through the admin port: how many rows went, whether its payload
+// still blocks through other bans and of what kinds, and whether its data was
+// already purged.
+func (s *Mailer) SendLiftEmail(target, actor, reason string, r LiftResult) error {
+	if actor == "" {
+		actor = "not stated"
+	}
+	still := "no: no other ban has its fingerprint"
+	if r.StillBlockedRows > 0 {
+		var kinds []string
+		for _, k := range r.StillBlockedKinds {
+			kinds = append(kinds, strings.TrimPrefix(pb.Kind(k).String(), "KIND_"))
+		}
+		still = fmt.Sprintf("yes, %d row(s) of other bans (%s). They are other reports of the same content and were left alone; lift each to unblock it",
+			r.StillBlockedRows, strings.Join(kinds, ", "))
+	}
+	purge := "not sent by this service"
+	if r.Purged {
+		purge = "already sent (resource.banned); lifting does not bring the data back"
+	}
+	body := fmt.Sprintf("Lifted through the admin port: %s\nRows removed: %d\nActor: %s\nReason: %s\n\n"+
+		"Still blocked by its fingerprint: %s.\nData purge: %s.\n",
+		target, r.Rows, actor, reason, still, purge)
+	if err := s.smtp.Send(s.sender, s.support, "", fmt.Sprintf("[lift] %s — %s", target, reason), body); err != nil {
+		return errors.Wrap(err, "failed to send lift notification")
+	}
+	log.Infof("lift notification sent to=%v", s.support)
+	return nil
+}
+
 func (s *Mailer) SendSupportEmail(n *Notice) error {
 	a := n.Abuse
 	body, err := s.render(n, supportTemplate)
