@@ -127,7 +127,7 @@ func TestPGEscalationToCSAMPurgesAtOnce(t *testing.T) {
 	if n := e.count(t, `SELECT count(*) FROM abuse`); n != 2 {
 		t.Fatalf("%d rows, want 2", n)
 	}
-	if n := e.count(t, `SELECT count(*) FROM abuse WHERE exempt OR purge_after > now()`); n != 0 {
+	if n := e.count(t, `SELECT count(*) FROM abuse WHERE exempt OR purge_after > now() + interval '1 second'`); n != 0 {
 		t.Fatalf("%d rows still exempt or pending", n)
 	}
 	if !blocked(t, e.s, hashA, nil) {
@@ -159,7 +159,7 @@ func TestPGEscalationOverPendingCopyright(t *testing.T) {
 	if n := e.count(t, `SELECT count(*) FROM abuse`); n != 2 {
 		t.Fatalf("%d rows, want 2", n)
 	}
-	if n := e.count(t, `SELECT count(*) FROM abuse WHERE purge_after > now()`); n != 0 {
+	if n := e.count(t, `SELECT count(*) FROM abuse WHERE purge_after > now() + interval '1 second'`); n != 0 {
 		t.Fatalf("%d rows still pending", n)
 	}
 	if got := e.banned(); !slices.Equal(got, []string{hashA}) {

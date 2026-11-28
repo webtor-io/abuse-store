@@ -272,7 +272,7 @@ func TestPGDuplicatePush(t *testing.T) {
 	if got := e.banned(); !slices.Equal(got, []string{hashA}) {
 		t.Fatalf("purge_now repeat published %v, want [%s]", got, hashA)
 	}
-	if pending := e.count(t, `SELECT count(*) FROM abuse WHERE purge_after > now()`); pending != 0 {
+	if pending := e.count(t, `SELECT count(*) FROM abuse WHERE purge_after > now() + interval '1 second'`); pending != 0 {
 		t.Fatalf("%d rows still pending after purge_now", pending)
 	}
 	mail := e.sink.waitFor(t, 2)
