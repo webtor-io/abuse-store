@@ -125,6 +125,8 @@ func (p *Policy) Resolve(in *pb.PushRequest, admin bool) (pb.Kind, string, error
 }
 
 // Actor validates the stated actor; the public port defaults it from source.
+// actorOutside is the service's own name for a hand edit, refused even if
+// ACTORS lists it: a caller must not pass for one.
 func (p *Policy) Actor(in string, admin bool, src pb.PushRequest_Source) (string, error) {
 	in = strings.TrimSpace(in)
 	if in == "" {
@@ -137,7 +139,7 @@ func (p *Policy) Actor(in string, admin bool, src pb.PushRequest_Source) (string
 			return "mail-intake", nil
 		}
 	}
-	if !p.Actors[in] {
+	if !p.Actors[in] || in == actorOutside {
 		return "", status.Error(codes.InvalidArgument, "unknown actor")
 	}
 	return in, nil

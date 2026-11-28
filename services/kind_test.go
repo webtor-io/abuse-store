@@ -85,6 +85,11 @@ func TestPolicyActor(t *testing.T) {
 			t.Errorf("Actor(%q, %v, %v) = %q, %v; want %q, %v", tc.in, tc.admin, tc.src, got, err, tc.want, tc.code)
 		}
 	}
+	// The service's own name for a hand edit, even if ACTORS lists it.
+	p = policyFromArgs(t, "--actors", "owner,"+actorOutside)
+	if got, err := p.Actor(actorOutside, true, 0); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("Actor(%q) with it in ACTORS = %q, %v; want InvalidArgument", actorOutside, got, err)
+	}
 }
 
 func TestEffectiveKind(t *testing.T) {
