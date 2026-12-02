@@ -87,9 +87,13 @@ func (p *Policy) Resolve(in *pb.PushRequest, admin bool) (pb.Kind, string, error
 	if _, ok := pb.Kind_name[int32(k)]; !ok {
 		return 0, "", status.Error(codes.InvalidArgument, "unknown kind")
 	}
+	csamReport := in.GetCause() == pb.PushRequest_CSAM_REPORT
 	if k == pb.Kind_KIND_UNSPECIFIED {
 		if in.GetRiskClass() != "" {
 			return 0, "", status.Error(codes.InvalidArgument, "risk_class needs KIND_RISK_CLASS")
+		}
+		if csamReport {
+			return pb.Kind_KIND_CSAM_REPORT, "", nil
 		}
 		if !admin {
 			switch in.GetCause() {
@@ -106,8 +110,10 @@ func (p *Policy) Resolve(in *pb.PushRequest, admin bool) (pb.Kind, string, error
 	if !admin && !publicKind(k) {
 		return 0, "", status.Error(codes.PermissionDenied, "kind is not allowed on the public port")
 	}
-	if in.GetCause() == pb.PushRequest_CSAM_REPORT {
-		return 0, "", status.Error(codes.InvalidArgument, "a CSAM report is mail only and is never a ban")
+	// KIND_CSAM_REPORT is the cause's own kind, and the cause takes no other
+	// but KIND_CSAM (the admin port's verdict on it): the letters go by cause.
+	if (k == pb.Kind_KIND_CSAM_REPORT) != csamReport && !(csamReport && k == pb.Kind_KIND_CSAM) {
+		return 0, "", status.Error(codes.InvalidArgument, "cause CSAM_REPORT bans as KIND_CSAM_REPORT or KIND_CSAM, and KIND_CSAM_REPORT needs that cause")
 	}
 	class := normClass(strings.TrimSpace(in.GetRiskClass()))
 	switch {
@@ -146,6 +152,7 @@ func (p *Policy) Actor(in string, admin bool, src pb.PushRequest_Source) (string
 }
 
 // forcesPurgeNow: these kinds are always purged at once and never exempted.
+// Not KIND_CSAM_REPORT: anyone can send one, so its purge waits for review.
 func forcesPurgeNow(k pb.Kind) bool {
 	return k == pb.Kind_KIND_CSAM || k == pb.Kind_KIND_RISK_CLASS
 }
@@ -154,15 +161,18 @@ func exemptable(k pb.Kind) bool { return !forcesPurgeNow(k) }
 
 // publicKind: kinds the public port accepts.
 func publicKind(k pb.Kind) bool {
-	return k == pb.Kind_KIND_COPYRIGHT || k == pb.Kind_KIND_INTIMATE_IMAGE || k == pb.Kind_KIND_UNSPECIFIED
+	return k == pb.Kind_KIND_COPYRIGHT || k == pb.Kind_KIND_INTIMATE_IMAGE || k == pb.Kind_KIND_CSAM_REPORT || k == pb.Kind_KIND_UNSPECIFIED
 }
 
-// severity orders kinds: CSAM > RISK_CLASS > MALWARE > INTIMATE_IMAGE > COPYRIGHT > OTHER > UNSPECIFIED.
+// severity orders kinds: CSAM > RISK_CLASS > CSAM_REPORT > MALWARE > INTIMATE_IMAGE > COPYRIGHT > OTHER > UNSPECIFIED.
+// An unverified CSAM report is below a verified class.
 func severity(k pb.Kind) int {
 	switch k {
 	case pb.Kind_KIND_CSAM:
-		return 6
+		return 7
 	case pb.Kind_KIND_RISK_CLASS:
+		return 6
+	case pb.Kind_KIND_CSAM_REPORT:
 		return 5
 	case pb.Kind_KIND_MALWARE:
 		return 4

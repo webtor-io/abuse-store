@@ -32,6 +32,10 @@ const (
 	Kind_KIND_INTIMATE_IMAGE Kind = 4
 	Kind_KIND_MALWARE        Kind = 5
 	Kind_KIND_OTHER          Kind = 6
+	// CSAM by a report from outside (cause CSAM_REPORT), not verified yet:
+	// blocked at once, purged after the server's --purge-delay, so a reviewer
+	// can ban it as KIND_CSAM or exempt it first.
+	Kind_KIND_CSAM_REPORT Kind = 7
 )
 
 // Enum value maps for Kind.
@@ -44,6 +48,7 @@ var (
 		4: "KIND_INTIMATE_IMAGE",
 		5: "KIND_MALWARE",
 		6: "KIND_OTHER",
+		7: "KIND_CSAM_REPORT",
 	}
 	Kind_value = map[string]int32{
 		"KIND_UNSPECIFIED":    0,
@@ -53,6 +58,7 @@ var (
 		"KIND_INTIMATE_IMAGE": 4,
 		"KIND_MALWARE":        5,
 		"KIND_OTHER":          6,
+		"KIND_CSAM_REPORT":    7,
 	}
 )
 
@@ -145,8 +151,13 @@ const (
 	PushRequest_MALWARE         PushRequest_Cause = 1
 	PushRequest_APP_ERROR       PushRequest_Cause = 2
 	PushRequest_QUESTION        PushRequest_Cause = 3
-	// Mailed to support only, prefixed [CSAM report]: never stored, never
-	// banned, no letter to the reporter, whatever the port or source.
+	// Banned at once as KIND_CSAM_REPORT (or KIND_CSAM on the admin port),
+	// never held by --form-confirm; the data purge waits out the delay.
+	// Support's letter is prefixed [CSAM report]; the reporter gets none.
+	// On the public port its fingerprint is dropped (it blocks by infohash
+	// only), and one naming more than 20 infohashes or more than the server's
+	// daily cap has left is mailed to support only, as is one with nothing
+	// left to block, on either port.
 	PushRequest_CSAM_REPORT PushRequest_Cause = 4
 	// Banned like ILLEGAL_CONTENT.
 	PushRequest_INTIMATE_IMAGE PushRequest_Cause = 5
@@ -683,7 +694,8 @@ type PushRequest struct {
 	GoodFaith    bool   `protobuf:"varint,15,opt,name=good_faith,json=goodFaith,proto3" json:"good_faith,omitempty"`
 	Authorized   bool   `protobuf:"varint,16,opt,name=authorized,proto3" json:"authorized,omitempty"`
 	// What kind of ban this is. Empty (UNSPECIFIED) on the public port is derived
-	// from cause; on the admin port it is stored as UNSPECIFIED.
+	// from cause; on the admin port it is stored as UNSPECIFIED, except for
+	// cause CSAM_REPORT, which gives KIND_CSAM_REPORT on both ports.
 	Kind Kind `protobuf:"varint,17,opt,name=kind,proto3,enum=Kind" json:"kind,omitempty"`
 	// Required with KIND_RISK_CLASS: one of the server's --risk-classes.
 	RiskClass string `protobuf:"bytes,18,opt,name=risk_class,json=riskClass,proto3" json:"risk_class,omitempty"`
@@ -1032,7 +1044,7 @@ const file_proto_abuse_store_proto_rawDesc = "" +
 	"\vfingerprint\x18\x02 \x01(\fR\vfingerprint\"$\n" +
 	"\n" +
 	"CheckReply\x12\x16\n" +
-	"\x06exists\x18\x01 \x01(\bR\x06exists*\x8f\x01\n" +
+	"\x06exists\x18\x01 \x01(\bR\x06exists*\xa5\x01\n" +
 	"\x04Kind\x12\x14\n" +
 	"\x10KIND_UNSPECIFIED\x10\x00\x12\r\n" +
 	"\tKIND_CSAM\x10\x01\x12\x13\n" +
@@ -1041,7 +1053,8 @@ const file_proto_abuse_store_proto_rawDesc = "" +
 	"\x13KIND_INTIMATE_IMAGE\x10\x04\x12\x10\n" +
 	"\fKIND_MALWARE\x10\x05\x12\x0e\n" +
 	"\n" +
-	"KIND_OTHER\x10\x062\xd2\x01\n" +
+	"KIND_OTHER\x10\x06\x12\x14\n" +
+	"\x10KIND_CSAM_REPORT\x10\a2\xd2\x01\n" +
 	"\n" +
 	"AbuseStore\x12\"\n" +
 	"\x04Push\x12\f.PushRequest\x1a\n" +

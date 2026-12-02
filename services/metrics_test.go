@@ -51,3 +51,38 @@ func TestPGSyncSetsGauges(t *testing.T) {
 		t.Errorf("pending CSAM = %v, want 0 (purged at once)", v)
 	}
 }
+
+// Every kind's ban series exists from the start on both ports, CSAM_REPORT
+// included, so a rate over it is 0 rather than absent. The public port always
+// states an actor, so nothing but init makes its "unspecified" series.
+func TestBanSeriesForEveryKind(t *testing.T) {
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	have := map[string]bool{}
+	for _, mf := range mfs {
+		if mf.GetName() != "abuse_store_decisions_total" {
+			continue
+		}
+		for _, mt := range mf.GetMetric() {
+			l := map[string]string{}
+			for _, lp := range mt.GetLabel() {
+				l[lp.GetName()] = lp.GetValue()
+			}
+			if l["action"] == evBan && l["actor"] == "unspecified" {
+				have[l["kind"]+"/"+l["port"]] = true
+			}
+		}
+	}
+	for _, k := range pb.Kind_name {
+		for _, p := range []string{portPublic, portAdmin} {
+			if !have[k+"/"+p] {
+				t.Errorf("no ban series for %s on %s", k, p)
+			}
+		}
+	}
+	if !have["KIND_CSAM_REPORT/"+portPublic] {
+		t.Error("no ban series for KIND_CSAM_REPORT on the public port")
+	}
+}

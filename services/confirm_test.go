@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -372,13 +373,19 @@ func TestPGIntimateImageBansOnceConfirmed(t *testing.T) {
 	}
 }
 
-// A CSAM report is a letter to support and nothing else, on any port, from
-// any source, flag or no flag, purge_now or not.
-func TestPGCSAMReportNeverBans(t *testing.T) {
-	e := newPGEnv(t, "0")
+// A CSAM report is never held and never mails its reporter, on any port,
+// from any source, flag or no flag: it bans at once as KIND_CSAM_REPORT, and
+// one letter goes to support, prefixed [CSAM report]. purge_now is honoured
+// on the admin port only.
+func TestPGCSAMReportIsNeverHeld(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	var adminHashes []string
+	i := 0
 	for _, g := range []*GRPC{e.pub, e.form, e.g} {
 		for _, src := range []pb.PushRequest_Source{pb.PushRequest_MAIL, pb.PushRequest_FORM} {
-			r, err := g.Push(context.Background(), &pb.PushRequest{Infohash: hashA, Cause: pb.PushRequest_CSAM_REPORT, Source: src,
+			h := strings.Repeat(string("123456"[i]), 40)
+			i++
+			r, err := g.Push(context.Background(), &pb.PushRequest{Infohash: h, Cause: pb.PushRequest_CSAM_REPORT, Source: src,
 				Email: reporter, Subject: "seen", PurgeNow: true})
 			if err != nil || r.GetConfirmationSent() {
 				t.Fatalf("admin=%v source=%v: %v, confirmation_sent %v", g.admin, src, err, r.GetConfirmationSent())
@@ -388,11 +395,21 @@ func TestPGCSAMReportNeverBans(t *testing.T) {
 				t.Fatalf("admin=%v source=%v: want one letter to support prefixed [CSAM report], got %+v", g.admin, src, mail)
 			}
 			e.sink.reset()
+			if rows := e.rows(t, h); len(rows) != 1 || rows[0].Kind != int(pb.Kind_KIND_CSAM_REPORT) || rows[0].Port != g.portName() || !blocked(t, e.s, h, nil) {
+				t.Fatalf("admin=%v source=%v: rows %+v, want one blocking CSAM_REPORT on %s", g.admin, src, rows, g.portName())
+			}
+			if g.admin {
+				adminHashes = append(adminHashes, h)
+			}
 		}
 	}
-	if blocked(t, e.s, hashA, nil) || e.count(t, `SELECT count(*) FROM abuse`) != 0 ||
-		e.count(t, `SELECT count(*) FROM unconfirmed_notice`) != 0 || len(e.banned()) != 0 {
-		t.Fatal("a CSAM report was stored, held or published")
+	if n := e.count(t, `SELECT count(*) FROM unconfirmed_notice`); n != 0 {
+		t.Fatalf("%d held", n)
+	}
+	got := e.banned()
+	slices.Sort(got)
+	if !slices.Equal(got, adminHashes) {
+		t.Fatalf("published %v, want only the admin port's purge_now %v", got, adminHashes)
 	}
 }
 

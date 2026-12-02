@@ -1,6 +1,8 @@
 package services
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -120,5 +122,23 @@ func TestPGStatsReport(t *testing.T) {
 	rows := e.stats(t, `action = 'report'`)
 	if len(rows) != 1 || rows[0].Targets != 5 || rows[0].Notices != 2 || rows[0].KindName != "UNSPECIFIED" {
 		t.Fatalf("report rows %+v, want 5 targets, 2 notices", rows)
+	}
+}
+
+// Every kind has its name in the view (CSAM_REPORT since migration 10), not
+// UNKNOWN.
+func TestPGStatsNameEveryKind(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	for k := range pb.Kind_name {
+		e.journalAt(t, banEv(day(1), evBan, fmt.Sprintf("%040x", k), pb.Kind(k)))
+	}
+	rows := e.stats(t, `action = 'ban'`)
+	if len(rows) != len(pb.Kind_name) {
+		t.Fatalf("%d ban rows, want one per kind", len(rows))
+	}
+	for _, r := range rows {
+		if want := strings.TrimPrefix(pb.Kind_name[int32(r.Kind)], "KIND_"); r.KindName != want {
+			t.Errorf("kind %d named %q, want %q", r.Kind, r.KindName, want)
+		}
 	}
 }

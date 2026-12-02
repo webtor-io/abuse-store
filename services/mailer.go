@@ -50,9 +50,10 @@ var (
 		"EmailQuote": emailQuote,
 	}).Parse(userTemplateSrc))
 	supportTemplate = template.Must(template.New("support").Funcs(template.FuncMap{
-		"CauseName": causeName,
-		"KindName":  shortKind,
-		"IsIllegal": isIllegal,
+		"CauseName":    causeName,
+		"KindName":     shortKind,
+		"IsIllegal":    isIllegal,
+		"IsCSAMReport": func(a *m.Abuse) bool { return a.Kind == int(pb.Kind_KIND_CSAM_REPORT) },
 	}).Parse(supportTemplateSrc))
 )
 
@@ -95,6 +96,8 @@ type Notice struct {
 	PurgeNow bool
 	// Confirmed: the reporter confirmed it through the link mailed to them.
 	Confirmed bool
+	// NotBlocked: why a CSAM report was mailed only (csamReportNotBlocked).
+	NotBlocked string
 }
 
 type NoticeHash struct {

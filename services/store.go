@@ -94,6 +94,9 @@ type Store struct {
 	// kind; nil before the first), read at prevAt by the database's clock.
 	prev   map[string]int
 	prevAt time.Time
+	// csamMu queues this replica's public CSAM reports for the cap's
+	// advisory lock (lockCSAMReports) without a connection each.
+	csamMu sync.Mutex
 }
 
 // NewStore takes NATS for the resource.banned fan-out; nil disables it.
@@ -1043,6 +1046,55 @@ func (s *Store) RecordReport(ctx context.Context, cause, source int, port string
 		return
 	}
 	observe(evs)
+}
+
+// csamCapLock is the advisory lock key of the CSAM-report cap ("CSAMCAP");
+// nothing else takes it.
+const csamCapLock int64 = 0x4353414d434150
+
+// lockCSAMReports takes the CSAM-report cap's lock and counts the CSAM reports
+// the public port banned in the last 24 hours, by the journal (one ban per
+// hash) and the database's clock. The caller bans, if it may, and then calls
+// release; until then no other public CSAM report on any replica counts, so
+// the count it read stays true. Only that path writes those bans (kind 7 is
+// cause CSAM_REPORT's alone, and such a report is never held).
+//
+// The lock is pg_advisory_xact_lock in a transaction of its own, held open
+// across the bans: they run in Store.push's transactions, on other
+// connections. Lock order: csamMu, the advisory lock, then Store.mu and any
+// row lock push takes; nothing holding those waits on the first two, and this
+// transaction holds no row lock, so there is no cycle. csamMu keeps it to one
+// connection per replica: waiters on the advisory lock would each hold one,
+// and with the pool's few spent the holder's own push could not get one.
+// ctx bounds the wait on another replica's holder.
+func (s *Store) lockCSAMReports(ctx context.Context) (n int, release func(), err error) {
+	db := s.p.Get()
+	if db == nil {
+		return 0, nil, errors.New("database not initialized")
+	}
+	s.csamMu.Lock()
+	tx, err := db.BeginContext(ctx)
+	if err != nil {
+		s.csamMu.Unlock()
+		return 0, nil, err
+	}
+	// Nothing is written: closing rolls back, which drops the lock.
+	release = func() {
+		_ = tx.Close()
+		s.csamMu.Unlock()
+	}
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(?)`, csamCapLock); err != nil {
+		release()
+		return 0, nil, err
+	}
+	// After the lock, so it sees every ban the last holder committed.
+	if _, err := tx.QueryOne(pg.Scan(&n), `SELECT count(*) FROM ban_event
+		WHERE action = ? AND kind = ? AND port = ? AND at > now() - interval '24 hours'`,
+		evBan, int(pb.Kind_KIND_CSAM_REPORT), portPublic); err != nil {
+		release()
+		return 0, nil, err
+	}
+	return n, release, nil
 }
 
 // AddUnconfirmed stores a form notice waiting for its reporter's
