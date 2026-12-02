@@ -119,7 +119,7 @@ func newApp() *cli.App {
 				},
 				cli.StringFlag{
 					Name:  "kind",
-					Usage: "Ban kind: csam, risk_class, copyright, intimate_image, malware or other (empty: the server decides from --cause)",
+					Usage: "Ban kind: csam, risk_class, csam_report, copyright, intimate_image, malware or other (empty: the server decides from --cause)",
 				},
 				cli.StringFlag{
 					Name:  "risk-class",
@@ -149,7 +149,7 @@ func newApp() *cli.App {
 				if k := c.String("kind"); k != "" {
 					var ok bool
 					if kind, ok = pb.Kind_value["KIND_"+strings.ToUpper(k)]; !ok {
-						return fmt.Errorf("kind %q is not csam, risk_class, copyright, intimate_image, malware or other", k)
+						return fmt.Errorf("kind %q is not csam, risk_class, csam_report, copyright, intimate_image, malware or other", k)
 					}
 				}
 				source, ok := pb.PushRequest_Source_value[strings.ToUpper(c.String("source"))]

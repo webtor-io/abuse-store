@@ -155,6 +155,12 @@ func TestPushKindFlags(t *testing.T) {
 	if !proto.Equal(r.got, want) {
 		t.Fatalf("got  %v\nwant %v", r.got, want)
 	}
+	if err := newApp().Run([]string{"cli", "-H", "127.0.0.1", "-P", port, "push", "--hash", a, "--cause", "csam_report", "--kind", "csam_report"}); err != nil {
+		t.Fatal(err)
+	}
+	if r.got.GetKind() != pb.Kind_KIND_CSAM_REPORT || r.got.GetCause() != pb.PushRequest_CSAM_REPORT {
+		t.Fatalf("--kind csam_report sent %v", r.got)
+	}
 }
 
 func TestPushUnknownKind(t *testing.T) {
@@ -209,6 +215,8 @@ func TestFormatLift(t *testing.T) {
 		{&pb.LiftReply{Rows: 1, StillBlockedRows: 2, StillBlockedKinds: []pb.Kind{pb.Kind_KIND_CSAM, pb.Kind_KIND_COPYRIGHT}, Purged: true, PayloadKnown: true},
 			"rows=1 still_blocked_rows=2 still_blocked_kinds=CSAM,COPYRIGHT purged=true payload_known=true"},
 		{&pb.LiftReply{}, "rows=0 still_blocked_rows=0 still_blocked_kinds= purged=false payload_known=false"},
+		{&pb.LiftReply{Rows: 1, StillBlockedRows: 1, StillBlockedKinds: []pb.Kind{pb.Kind_KIND_CSAM_REPORT}, PayloadKnown: true},
+			"rows=1 still_blocked_rows=1 still_blocked_kinds=CSAM_REPORT purged=false payload_known=true"},
 	} {
 		if got := formatLift(c.in); got != c.want {
 			t.Errorf("got  %q\nwant %q", got, c.want)
