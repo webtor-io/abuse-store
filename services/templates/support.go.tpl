@@ -16,15 +16,19 @@ Statement: {{ if .Abuse.Authorized }}yes{{ else }}NO{{ end }}, the reporter owns
 {{ end }}{{ if .NotBlocked }}
 NOT BLOCKED: {{ .NotBlocked }}; this report was mailed only.
 If it is CSAM, ban it as CSAM on the admin port (ban-hash.sh BAN_KIND=CSAM).
-{{ else if IsIllegal .Abuse }}{{ if and .PurgeNow (not .AllExempt) }}
-Data purge: immediate, sent with this notice.
-{{ else if and .Added (IsCSAMReport .Abuse) }}
+{{ else if IsCSAMReport .Abuse }}{{ if and .Added (not .PurgeNow) }}
 Access was closed at once: the block is already in place. The report is not verified.
 Data purge: waits until {{ .Abuse.PurgeAfter.UTC.Format "2006-01-02 15:04 UTC" }}, for the review. Before then:
   if it is CSAM, ban it as CSAM on the admin port (ban-hash.sh BAN_KIND=CSAM): the data is purged at once, and it can no longer be exempted;
   if it is not, exempt it on the admin port (abuse-store-client exempt --hash <hash> --reason "..."): the block lifts, and the purge never goes out.
 A manual metadata backfill run in the meantime can still remove the data.
 An infohash already in the stoplist keeps the schedule of its earlier notice, and exempting it would lift its earlier ban too.
+{{ else }}{{ if and .PurgeNow (not .AllExempt) }}
+Data purge: immediate, sent with this notice.
+{{ end }}
+If it is CSAM, ban it as CSAM on the admin port (ban-hash.sh BAN_KIND=CSAM).
+{{ end }}{{ else if IsIllegal .Abuse }}{{ if and .PurgeNow (not .AllExempt) }}
+Data purge: immediate, sent with this notice.
 {{ else if .Added }}
 Data purge: the automatic purge waits until {{ .Abuse.PurgeAfter.UTC.Format "2006-01-02 15:04 UTC" }}. The block is already in place.
 Setting exempt on the row or deleting it before then cancels it:

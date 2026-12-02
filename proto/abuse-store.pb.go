@@ -154,9 +154,10 @@ const (
 	// Banned at once as KIND_CSAM_REPORT (or KIND_CSAM on the admin port),
 	// never held by --form-confirm; the data purge waits out the delay.
 	// Support's letter is prefixed [CSAM report]; the reporter gets none.
-	// On the public port, one naming more than 20 infohashes or more than the
-	// server's daily cap has left, and on either port one naming nothing to
-	// block, is mailed to support only.
+	// On the public port its fingerprint is dropped (it blocks by infohash
+	// only), and one naming more than 20 infohashes or more than the server's
+	// daily cap has left is mailed to support only, as is one with nothing
+	// left to block, on either port.
 	PushRequest_CSAM_REPORT PushRequest_Cause = 4
 	// Banned like ILLEGAL_CONTENT.
 	PushRequest_INTIMATE_IMAGE PushRequest_Cause = 5

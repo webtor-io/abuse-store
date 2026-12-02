@@ -406,6 +406,93 @@ func TestPGCSAMReportGateHoldsOneConnection(t *testing.T) {
 	}
 }
 
+// A public CSAM report blocks by infohash only: its fingerprint is dropped,
+// since it would block every torrent of the payload in a row Exempt cannot
+// reach, and one naming only a fingerprint is mailed only. The admin port
+// keeps the fingerprint.
+func TestPGPublicCSAMReportBlocksByInfohashOnly(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() { log.StandardLogger().ReplaceHooks(make(log.LevelHooks)) })
+	in := csamReport(hashA, pb.PushRequest_FORM)
+	in.Fingerprint = digest(0x71)
+	if _, err := e.form.Push(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	if rows := e.rows(t, hashA); len(rows) != 1 || len(rows[0].Fingerprint) != 0 {
+		t.Fatalf("rows %+v, want one without a fingerprint", rows)
+	}
+	if !blocked(t, e.s, hashA, nil) || blocked(t, e.s, "", digest(0x71)) {
+		t.Fatal("want blocked by infohash, not by fingerprint")
+	}
+	if !slices.ContainsFunc(hook.AllEntries(), func(en *log.Entry) bool {
+		return en.Level == log.WarnLevel && en.Message == "dropping the fingerprint of a public CSAM report"
+	}) {
+		t.Error("the dropped fingerprint is not logged")
+	}
+	e.sink.waitFor(t, 1)
+	e.sink.reset()
+
+	in = csamReport("", pb.PushRequest_FORM)
+	in.Fingerprint = digest(0x72)
+	if _, err := e.pub.Push(context.Background(), in); err != nil {
+		t.Fatalf("fingerprint only: %v, want success", err)
+	}
+	if n := e.count(t, `SELECT count(*) FROM abuse`); n != 1 || blocked(t, e.s, "", digest(0x72)) {
+		t.Fatalf("fingerprint only: %d rows, want the first report's only, and no block", n)
+	}
+	if ev := e.lastEvent(t, evReport); ev.Port != portPublic || ev.Hashes != 0 {
+		t.Fatalf("report event %+v", ev)
+	}
+	if l := e.sink.waitFor(t, 1).to("support@example.com"); !strings.Contains(l, "NOT BLOCKED: it names no primary infohash to block") {
+		t.Fatalf("letter:\n%s", l)
+	}
+
+	in = csamReport(hashB, pb.PushRequest_MAIL)
+	in.Fingerprint = digest(0x73)
+	if _, err := e.g.Push(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	if rows := e.rows(t, hashB); len(rows) != 1 || len(rows[0].Fingerprint) != fingerprintSize || !blocked(t, e.s, "", digest(0x73)) {
+		t.Fatalf("admin: rows %+v, want the fingerprint kept and blocking", rows)
+	}
+}
+
+// A CSAM report that adds no ban of its own still asks for the review: of a
+// hash already blocked (stored again as CSAM_REPORT, keeping the earlier
+// schedule) and of an exempt hash (absorbed), support's letter says to ban it
+// as CSAM if it is, and offers no exemption.
+func TestPGCSAMReportLetterOfABlockedOrExemptHash(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	const step = "If it is CSAM, ban it as CSAM on the admin port (ban-hash.sh BAN_KIND=CSAM)."
+	for _, h := range []string{hashA, hashB} {
+		if _, err := e.pub.Push(context.Background(), &pb.PushRequest{Infohash: h, Source: pb.PushRequest_MAIL}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rows, c := e.exempt(t, hashB); c != codes.OK || rows != 1 {
+		t.Fatalf("exempt: %d, %v", rows, c)
+	}
+	e.sink.waitFor(t, 3)
+	e.sink.reset()
+	for _, tc := range []struct{ h, mark string }{
+		{hashA, hashA + " (already in the stoplist; stored again as CSAM_REPORT)"},
+		{hashB, hashB + " (exempt)"},
+	} {
+		if _, err := e.form.Push(context.Background(), csamReport(tc.h, pb.PushRequest_FORM)); err != nil {
+			t.Fatal(err)
+		}
+		l := e.sink.waitFor(t, 1).to("support@example.com")
+		if !strings.Contains(l, tc.mark) || !strings.Contains(l, step) {
+			t.Errorf("letter lacks %q or the CSAM step:\n%s", tc.mark, l)
+		}
+		if strings.Contains(l, "exempt --hash") || strings.Contains(l, "UPDATE abuse") || strings.Contains(l, "Access was closed") {
+			t.Errorf("letter offers an exemption or claims a new block:\n%s", l)
+		}
+		e.sink.reset()
+	}
+}
+
 // Cap 0 never bans a CSAM report on the public port; nor does a report that
 // names nothing to block, on either port. Both are mailed to support.
 func TestPGCSAMReportMailedOnly(t *testing.T) {
@@ -418,8 +505,8 @@ func TestPGCSAMReportMailedOnly(t *testing.T) {
 		hash int
 	}{
 		{off, csamReport(hashA, pb.PushRequest_FORM), "over the daily cap of 0 automatic bans", 1},
-		{e.pub, csamReport("", pb.PushRequest_FORM), "it names no infohash or fingerprint", 0},
-		{e.g, csamReport("", pb.PushRequest_MAIL), "it names no infohash or fingerprint", 0},
+		{e.pub, csamReport("", pb.PushRequest_FORM), "it names no primary infohash to block", 0},
+		{e.g, csamReport("", pb.PushRequest_MAIL), "it names no primary infohash to block", 0},
 	} {
 		if _, err := tc.g.Push(context.Background(), tc.in); err != nil {
 			t.Fatalf("%s: %v", tc.why, err)

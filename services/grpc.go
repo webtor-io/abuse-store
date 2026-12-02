@@ -204,6 +204,13 @@ func (s *GRPC) Push(ctx context.Context, in *pb.PushRequest) (*pb.PushReply, err
 		log.WithField("infohash", infohash).WithField("len", len(fingerprint)).Warn("dropping fingerprint of wrong length")
 		fingerprint = nil
 	}
+	if csamReport && !s.admin && len(fingerprint) != 0 {
+		// Anyone can send one: its fingerprint would block every torrent of
+		// the payload, in a row Exempt cannot reach (it takes an infohash)
+		// and no purge clears. It blocks by infohash only; the form sends none.
+		log.WithField("notice_id", noticeID).WithField("infohash", infohash).Warn("dropping the fingerprint of a public CSAM report")
+		fingerprint = nil
+	}
 
 	email := in.GetEmail()
 	if email != "" {
@@ -382,7 +389,7 @@ const csamReportMaxHashes = 20
 func (s *GRPC) csamReportNotBlocked(ctx context.Context, a *m.Abuse, hashes []string) (string, func()) {
 	none := func() {}
 	if a.Infohash == "" && len(a.Fingerprint) == 0 {
-		return "it names no infohash or fingerprint to block", none
+		return "it names no primary infohash to block", none
 	}
 	if s.admin {
 		return "", none
