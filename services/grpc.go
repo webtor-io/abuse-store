@@ -242,7 +242,10 @@ func (s *GRPC) Push(ctx context.Context, in *pb.PushRequest) (*pb.PushReply, err
 	}
 	var notBlocked string
 	if csamReport {
-		notBlocked = s.csamReportNotBlocked(ctx, a)
+		var release func()
+		notBlocked, release = s.csamReportNotBlocked(ctx, a, hashes)
+		// Past the ban below: the cap's count and the bans are one step.
+		defer release()
 	}
 	if !bans(in.GetCause()) || notBlocked != "" {
 		s.store.RecordReport(ctx, a.Cause, a.Source, s.portName(), len(named(hashes)))
@@ -360,32 +363,46 @@ func bans(c pb.PushRequest_Cause) bool {
 	return c == pb.PushRequest_ILLEGAL_CONTENT || c == pb.PushRequest_INTIMATE_IMAGE || c == pb.PushRequest_CSAM_REPORT
 }
 
-// csamReportNotBlocked says why a CSAM report (a, as prepareKind left it) is
-// mailed to support only, as before such reports banned, or "" when it bans:
-// it names nothing to block, or on the public port the daily cap is reached
+// csamReportMaxHashes is the most infohashes a CSAM report on the public port
+// may block at once, the web form's own limit; one naming more is mailed only.
+const csamReportMaxHashes = 20
+
+// csamReportNotBlocked says why a CSAM report (a, as prepareKind left it, and
+// its hashes) is mailed to support only, as before such reports banned, or ""
+// when it bans: it names nothing to block; or, on the public port, more than
+// csamReportMaxHashes infohashes, or more hashes than the daily cap has left
 // (cap 0: always), or the count failed. The admin port has no cap.
 //
-// ponytail: counted before the ban and outside its transaction, so racing
-// reports, and the hashes of one notice, can pass the cap by a few; a lock
-// over the count and the bans would close it.
-func (s *GRPC) csamReportNotBlocked(ctx context.Context, a *m.Abuse) string {
+// The whole notice is weighed: every hash can journal one ban, so the count of
+// the last 24 hours plus len(hashes) must stay within the cap, and an all-or-
+// nothing answer never bans part of a notice. When it bans, the caller holds
+// the returned release until its bans are done: the count and the bans run
+// under the cap's lock (Store.lockCSAMReports), so reports racing on any
+// replica cannot all take the last slot. release is never nil.
+func (s *GRPC) csamReportNotBlocked(ctx context.Context, a *m.Abuse, hashes []string) (string, func()) {
+	none := func() {}
 	if a.Infohash == "" && len(a.Fingerprint) == 0 {
-		return "it names no infohash or fingerprint to block"
+		return "it names no infohash or fingerprint to block", none
 	}
 	if s.admin {
-		return ""
+		return "", none
 	}
 	l := log.WithField("notice_id", a.NoticeID).WithField("cap", s.csamCap)
-	n, err := s.store.csamReportBans(ctx)
+	if k := len(named(hashes)); k > csamReportMaxHashes {
+		l.WithField("hashes", k).Warn("CSAM report mailed only: it names more infohashes than one report may block")
+		return fmt.Sprintf("it names %d infohashes, more than the %d one CSAM report may block", k, csamReportMaxHashes), none
+	}
+	n, release, err := s.store.lockCSAMReports(ctx)
 	if err != nil {
 		l.WithError(err).Error("CSAM report mailed only: failed to count the day's bans")
-		return "the day's automatic bans of CSAM reports could not be counted"
+		return "the day's automatic bans of CSAM reports could not be counted", none
 	}
-	if n >= int(s.csamCap) {
-		l.WithField("bans", n).Warn("CSAM report mailed only: over the daily cap of automatic bans")
-		return fmt.Sprintf("over the daily cap of %d automatic bans of CSAM reports", s.csamCap)
+	if k := len(hashes); n+k > int(s.csamCap) {
+		release()
+		l.WithField("bans", n).WithField("hashes", k).Warn("CSAM report mailed only: over the daily cap of automatic bans")
+		return fmt.Sprintf("over the daily cap of %d automatic bans of CSAM reports (%d in the last 24 hours, %d more named)", s.csamCap, n, k), none
 	}
-	return ""
+	return "", release
 }
 
 // ban stores a banning notice, hash by hash, and returns it for the letters;

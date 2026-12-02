@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -201,6 +202,207 @@ func TestPGCSAMReportDailyCap(t *testing.T) {
 	}
 	if rows := e.rows(t, hashC); len(rows) != 1 || rows[0].Kind != int(pb.Kind_KIND_CSAM_REPORT) || rows[0].Port != portAdmin || !blocked(t, e.s, hashC, nil) {
 		t.Fatalf("admin port over the public cap: rows %+v, want one blocking CSAM_REPORT", rows)
+	}
+}
+
+func hashN(i int) string { return fmt.Sprintf("%040x", i) }
+
+// reportOf is a CSAM report from the form naming hashes[0] and the rest as extras.
+func reportOf(hashes ...string) *pb.PushRequest {
+	in := csamReport(hashes[0], pb.PushRequest_FORM)
+	in.ExtraInfohashes = hashes[1:]
+	return in
+}
+
+// The cap weighs the whole notice: with 3 of 5 taken, a report of 3 hashes is
+// mailed only, none of them banned; one of 2 fills the cap exactly and bans.
+func TestPGCSAMReportCapWeighsTheWholeNotice(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	capped := &GRPC{store: e.s, mailer: e.pub.mailer, csamCap: 5}
+	for i := 1; i <= 3; i++ {
+		if _, err := capped.Push(context.Background(), reportOf(hashN(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.sink.waitFor(t, 3)
+	e.sink.reset()
+	if _, err := capped.Push(context.Background(), reportOf(hashN(11), hashN(12), hashN(13))); err != nil {
+		t.Fatalf("3 hashes over the cap: %v, want success", err)
+	}
+	if n := e.count(t, `SELECT count(*) FROM abuse`); n != 3 {
+		t.Fatalf("%d rows, want the first 3 only: a notice past the cap bans none of its hashes", n)
+	}
+	if ev := e.lastEvent(t, evReport); ev.Hashes != 3 {
+		t.Fatalf("report event %+v", ev)
+	}
+	if l := e.sink.waitFor(t, 1).to("support@example.com"); !strings.Contains(l, "NOT BLOCKED: over the daily cap of 5 automatic bans of CSAM reports (3 in the last 24 hours, 3 more named)") {
+		t.Fatalf("letter:\n%s", l)
+	}
+	if _, err := capped.Push(context.Background(), reportOf(hashN(21), hashN(22))); err != nil {
+		t.Fatal(err)
+	}
+	if !blocked(t, e.s, hashN(21), nil) || !blocked(t, e.s, hashN(22), nil) {
+		t.Fatal("2 hashes filling the cap exactly: not banned")
+	}
+}
+
+// A public CSAM report may block at most csamReportMaxHashes infohashes: one
+// naming more is mailed only, with a warning, none banned. The admin port has
+// no such limit.
+func TestPGCSAMReportNamingTooManyHashes(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	var many []string
+	for i := 1; i <= csamReportMaxHashes+1; i++ {
+		many = append(many, hashN(i))
+	}
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() { log.StandardLogger().ReplaceHooks(make(log.LevelHooks)) })
+	if _, err := e.form.Push(context.Background(), reportOf(many...)); err != nil {
+		t.Fatalf("21 hashes: %v, want success", err)
+	}
+	if n := e.count(t, `SELECT count(*) FROM abuse`); n != 0 {
+		t.Fatalf("21 hashes: %d rows, want none", n)
+	}
+	if l := e.sink.waitFor(t, 1).to("support@example.com"); !strings.Contains(l, "NOT BLOCKED: it names 21 infohashes, more than the 20 one CSAM report may block") {
+		t.Fatalf("letter:\n%s", l)
+	}
+	if !slices.ContainsFunc(hook.AllEntries(), func(en *log.Entry) bool { return en.Level == log.WarnLevel && en.Data["hashes"] == 21 }) {
+		t.Fatal("no warning")
+	}
+	e.sink.reset()
+	if _, err := e.form.Push(context.Background(), reportOf(many[:csamReportMaxHashes]...)); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count(t, `SELECT count(*) FROM abuse`); n != csamReportMaxHashes {
+		t.Fatalf("20 hashes: %d rows, want 20", n)
+	}
+	e.sink.waitFor(t, 1)
+	e.exec(t, `TRUNCATE abuse`)
+	e.sync(t)
+	if _, err := e.g.Push(context.Background(), reportOf(many...)); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count(t, `SELECT count(*) FROM abuse`); n != len(many) {
+		t.Fatalf("admin, 21 hashes: %d rows, want 21", n)
+	}
+}
+
+// gateSessions counts the cap's transactions on the database: parked after
+// the count (idle in transaction), and waiting for the cap's advisory lock.
+func (e *pgEnv) gateSessions(t *testing.T) (counted, waiting int) {
+	t.Helper()
+	var r struct{ Counted, Waiting int }
+	if _, err := e.s.p.Get().QueryOne(&r, `SELECT
+		count(*) FILTER (WHERE state = 'idle in transaction' AND query LIKE '%FROM ban_event%') AS counted,
+		count(*) FILTER (WHERE wait_event_type = 'Lock' AND wait_event = 'advisory') AS waiting
+		FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`); err != nil {
+		t.Fatal(err)
+	}
+	return r.Counted, r.Waiting
+}
+
+// waitGate waits until n reports are inside the gate: counted, or waiting for
+// the lock. It gives up after 2 s without failing: the outcome is for the
+// test to judge (a gate that drops its lock before the bans is never seen
+// here, and its reports have counted by then).
+func (e *pgEnv) waitGate(t *testing.T, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if c, w := e.gateSessions(t); c+w >= n {
+			return
+		}
+	}
+	t.Logf("%d reports not seen in the cap's gate", n)
+}
+
+// Two replicas race for the cap's last slot. Each one's bans are held back
+// (its Store.mu) until both reports are in: the one that counted first waits
+// at its ban, still holding the lock, and the other waits for the lock. Then
+// exactly one bans, and the other, counting after it, is mailed only.
+func TestPGCSAMReportRaceForTheLastSlot(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	other := newTestStore(t) // a second replica on the same database
+	other.p, other.n, other.pd = e.s.p, e.s.n, e.s.pd
+	g1 := &GRPC{store: e.s, mailer: e.pub.mailer, csamCap: 2}
+	g2 := &GRPC{store: other, mailer: e.pub.mailer, csamCap: 2}
+	if _, err := g1.Push(context.Background(), reportOf(hashA)); err != nil {
+		t.Fatal(err)
+	}
+	e.s.mu.Lock()
+	other.mu.Lock()
+	held := true
+	unhold := func() {
+		if held {
+			e.s.mu.Unlock()
+			other.mu.Unlock()
+			held = false
+		}
+	}
+	defer unhold()
+	errs := make(chan error, 2)
+	for _, r := range []struct {
+		g *GRPC
+		h string
+	}{{g1, hashB}, {g2, hashC}} {
+		go func() {
+			_, err := r.g.Push(context.Background(), reportOf(r.h))
+			errs <- err
+		}()
+	}
+	e.waitGate(t, 2)
+	unhold()
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := e.count(t, `SELECT count(*) FROM abuse WHERE infohash IN (?, ?)`, hashB, hashC); n != 1 {
+		t.Fatalf("%d of the two racing reports banned, want exactly 1", n)
+	}
+	if n := e.count(t, `SELECT count(*) FROM ban_event WHERE action = 'ban' AND kind = 7 AND port = 'public'`); n != 2 {
+		t.Fatalf("%d public CSAM-report bans, want the cap of 2", n)
+	}
+	if n := e.count(t, `SELECT count(*) FROM ban_event WHERE action = 'report'`); n != 1 {
+		t.Fatalf("%d report events, want 1", n)
+	}
+}
+
+// On one replica the reports queue for the cap's lock without a connection
+// each: with more of them than the pool has connections, only the holder's
+// transaction is open, and every report still goes through once it is done.
+func TestPGCSAMReportGateHoldsOneConnection(t *testing.T) {
+	e := newPGEnv(t, "72h")
+	const n = 6 // the pool has 5
+	e.s.mu.Lock()
+	held := true
+	defer func() {
+		if held {
+			e.s.mu.Unlock()
+		}
+	}()
+	errs := make(chan error, n)
+	for i := range n {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := e.pub.Push(ctx, reportOf(hashN(i+1)))
+			errs <- err
+		}()
+	}
+	e.waitGate(t, 1)
+	time.Sleep(300 * time.Millisecond) // the others queue meanwhile
+	if c, w := e.gateSessions(t); c+w != 1 {
+		t.Errorf("%d of the cap's transactions open (%d waiting for the lock), want only the holder's", c+w, w)
+	}
+	e.s.mu.Unlock()
+	held = false
+	for range n {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+	if got := e.count(t, `SELECT count(*) FROM abuse`); got != n {
+		t.Fatalf("%d rows, want %d", got, n)
 	}
 }
 
