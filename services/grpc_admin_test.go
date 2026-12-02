@@ -122,7 +122,7 @@ func TestPublicPortLogsIgnoredPurgeNow(t *testing.T) {
 func TestKindOnACauseThatDoesNotBan(t *testing.T) {
 	for _, in := range []*pb.PushRequest{
 		{Cause: pb.PushRequest_MALWARE, Kind: pb.Kind_KIND_MALWARE},
-		{Cause: pb.PushRequest_CSAM_REPORT, Kind: pb.Kind_KIND_CSAM},
+		{Cause: pb.PushRequest_APP_ERROR, Kind: pb.Kind_KIND_CSAM_REPORT},
 		{Cause: pb.PushRequest_QUESTION, RiskClass: "ZOOPHILIA"},
 	} {
 		if _, err := (&GRPC{admin: true}).Push(context.Background(), in); status.Code(err) != codes.InvalidArgument {

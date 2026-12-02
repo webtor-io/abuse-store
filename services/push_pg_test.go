@@ -111,8 +111,8 @@ func newPGEnv(t *testing.T, purgeDelay string) *pgEnv {
 	mr := &Mailer{sender: "noreply@example.com", support: "support@example.com", smtp: smtp}
 	return &pgEnv{
 		g:    &GRPC{store: st, mailer: mr, admin: true},
-		pub:  &GRPC{store: st, mailer: mr},
-		form: &GRPC{store: st, mailer: mr, formConfirm: true, confirmURL: testConfirmURL},
+		pub:  &GRPC{store: st, mailer: mr, csamCap: 50},
+		form: &GRPC{store: st, mailer: mr, formConfirm: true, confirmURL: testConfirmURL, csamCap: 50},
 		s:    st,
 		sink: sink,
 		banned: func() []string {

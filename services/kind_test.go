@@ -37,7 +37,16 @@ func TestPolicyResolve(t *testing.T) {
 		{"admin csam", req(pb.Kind_KIND_CSAM, "", "", 0), true, pb.Kind_KIND_CSAM, "", codes.OK},
 		{"admin other no work", req(pb.Kind_KIND_OTHER, "", "", 0), true, 0, "", codes.InvalidArgument},
 		{"admin other", req(pb.Kind_KIND_OTHER, "", "why", 0), true, pb.Kind_KIND_OTHER, "", codes.OK},
-		{"admin csam on csam report", req(pb.Kind_KIND_CSAM, "", "", pb.PushRequest_CSAM_REPORT), true, 0, "", codes.InvalidArgument},
+		{"admin csam on csam report", req(pb.Kind_KIND_CSAM, "", "", pb.PushRequest_CSAM_REPORT), true, pb.Kind_KIND_CSAM, "", codes.OK},
+		{"public csam report inferred", req(0, "", "", pb.PushRequest_CSAM_REPORT), false, pb.Kind_KIND_CSAM_REPORT, "", codes.OK},
+		{"admin csam report inferred", req(0, "", "", pb.PushRequest_CSAM_REPORT), true, pb.Kind_KIND_CSAM_REPORT, "", codes.OK},
+		{"public csam report explicit", req(pb.Kind_KIND_CSAM_REPORT, "", "", pb.PushRequest_CSAM_REPORT), false, pb.Kind_KIND_CSAM_REPORT, "", codes.OK},
+		{"admin csam report explicit", req(pb.Kind_KIND_CSAM_REPORT, "", "", pb.PushRequest_CSAM_REPORT), true, pb.Kind_KIND_CSAM_REPORT, "", codes.OK},
+		{"public csam on csam report", req(pb.Kind_KIND_CSAM, "", "", pb.PushRequest_CSAM_REPORT), false, 0, "", codes.PermissionDenied},
+		{"public copyright on csam report", req(pb.Kind_KIND_COPYRIGHT, "", "", pb.PushRequest_CSAM_REPORT), false, 0, "", codes.InvalidArgument},
+		{"admin malware on csam report", req(pb.Kind_KIND_MALWARE, "", "", pb.PushRequest_CSAM_REPORT), true, 0, "", codes.InvalidArgument},
+		{"public csam report kind on takedown", req(pb.Kind_KIND_CSAM_REPORT, "", "", 0), false, 0, "", codes.InvalidArgument},
+		{"csam report with class", req(pb.Kind_KIND_CSAM_REPORT, "ZOOPHILIA", "", pb.PushRequest_CSAM_REPORT), true, 0, "", codes.InvalidArgument},
 		{"unknown kind", req(99, "", "", 0), true, 0, "", codes.InvalidArgument},
 	}
 	for _, tc := range tests {
@@ -61,6 +70,9 @@ func TestPolicyRequireKind(t *testing.T) {
 	}
 	if k, _, err := p.Resolve(&pb.PushRequest{}, false); err != nil || k != pb.Kind_KIND_COPYRIGHT {
 		t.Fatalf("public is derived, not required: %v %v", k, err)
+	}
+	if k, _, err := p.Resolve(&pb.PushRequest{Cause: pb.PushRequest_CSAM_REPORT}, true); err != nil || k != pb.Kind_KIND_CSAM_REPORT {
+		t.Fatalf("admin CSAM report is derived, not required: %v %v", k, err)
 	}
 }
 
@@ -102,14 +114,25 @@ func TestEffectiveKind(t *testing.T) {
 	if got := effectiveKind(); got != pb.Kind_KIND_UNSPECIFIED {
 		t.Errorf("got %v", got)
 	}
-	if !forcesPurgeNow(pb.Kind_KIND_CSAM) || !forcesPurgeNow(pb.Kind_KIND_RISK_CLASS) || forcesPurgeNow(pb.Kind_KIND_COPYRIGHT) {
+	if !forcesPurgeNow(pb.Kind_KIND_CSAM) || !forcesPurgeNow(pb.Kind_KIND_RISK_CLASS) || forcesPurgeNow(pb.Kind_KIND_COPYRIGHT) || forcesPurgeNow(pb.Kind_KIND_CSAM_REPORT) {
 		t.Error("forcesPurgeNow")
 	}
-	if exemptable(pb.Kind_KIND_CSAM) || !exemptable(pb.Kind_KIND_MALWARE) {
+	if exemptable(pb.Kind_KIND_CSAM) || !exemptable(pb.Kind_KIND_MALWARE) || !exemptable(pb.Kind_KIND_CSAM_REPORT) {
 		t.Error("exemptable")
 	}
-	if !publicKind(pb.Kind_KIND_COPYRIGHT) || !publicKind(pb.Kind_KIND_UNSPECIFIED) || publicKind(pb.Kind_KIND_MALWARE) {
+	if !publicKind(pb.Kind_KIND_COPYRIGHT) || !publicKind(pb.Kind_KIND_UNSPECIFIED) || !publicKind(pb.Kind_KIND_CSAM_REPORT) || publicKind(pb.Kind_KIND_MALWARE) {
 		t.Error("publicKind")
+	}
+	// Heaviest first, every kind placed.
+	order := []pb.Kind{pb.Kind_KIND_CSAM, pb.Kind_KIND_RISK_CLASS, pb.Kind_KIND_CSAM_REPORT, pb.Kind_KIND_MALWARE,
+		pb.Kind_KIND_INTIMATE_IMAGE, pb.Kind_KIND_COPYRIGHT, pb.Kind_KIND_OTHER, pb.Kind_KIND_UNSPECIFIED}
+	if len(order) != len(pb.Kind_name) {
+		t.Fatalf("order lists %d kinds of %d", len(order), len(pb.Kind_name))
+	}
+	for i := 1; i < len(order); i++ {
+		if severity(order[i-1]) <= severity(order[i]) {
+			t.Errorf("%v is not heavier than %v", order[i-1], order[i])
+		}
 	}
 }
 

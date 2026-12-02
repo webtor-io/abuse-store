@@ -1045,6 +1045,21 @@ func (s *Store) RecordReport(ctx context.Context, cause, source int, port string
 	observe(evs)
 }
 
+// csamReportBans counts the CSAM reports the public port banned in the last
+// 24 hours, by the journal (one per hash) and the database's clock: the
+// daily cap's count.
+func (s *Store) csamReportBans(ctx context.Context) (int, error) {
+	db := s.p.Get()
+	if db == nil {
+		return 0, errors.New("database not initialized")
+	}
+	var n int
+	_, err := db.QueryOneContext(ctx, pg.Scan(&n), `SELECT count(*) FROM ban_event
+		WHERE action = ? AND kind = ? AND port = ? AND at > now() - interval '24 hours'`,
+		evBan, int(pb.Kind_KIND_CSAM_REPORT), portPublic)
+	return n, err
+}
+
 // AddUnconfirmed stores a form notice waiting for its reporter's
 // confirmation, under the sha256 of its token, journals held, and returns
 // when it expires.

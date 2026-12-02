@@ -393,7 +393,7 @@ func TestPGHeldAndConfirmedEvents(t *testing.T) {
 func TestPGReportEventHasNoHashes(t *testing.T) {
 	e := newPGEnv(t, "72h")
 	if _, err := e.pub.Push(context.Background(), &pb.PushRequest{Infohash: hashA, ExtraInfohashes: []string{hashB},
-		Cause: pb.PushRequest_CSAM_REPORT, Source: pb.PushRequest_FORM, NoticeId: "n-1", Fingerprint: digest(0x64)}); err != nil {
+		Cause: pb.PushRequest_MALWARE, Source: pb.PushRequest_FORM, NoticeId: "n-1", Fingerprint: digest(0x64)}); err != nil {
 		t.Fatal(err)
 	}
 	evs := e.journal(t)
@@ -402,7 +402,7 @@ func TestPGReportEventHasNoHashes(t *testing.T) {
 	}
 	ev := evs[0]
 	if ev.Action != evReport || ev.Hashes != 2 || ev.Infohash != "" || ev.NoticeID != "" || ev.Fingerprint != nil ||
-		ev.Cause == nil || *ev.Cause != int(pb.PushRequest_CSAM_REPORT) || ev.Source == nil || *ev.Source != int(pb.PushRequest_FORM) || ev.Port != "public" {
+		ev.Cause == nil || *ev.Cause != int(pb.PushRequest_MALWARE) || ev.Source == nil || *ev.Source != int(pb.PushRequest_FORM) || ev.Port != "public" {
 		t.Fatalf("event %+v", ev)
 	}
 	if n := e.count(t, `SELECT count(*) FROM abuse`); n != 0 {

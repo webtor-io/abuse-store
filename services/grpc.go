@@ -46,6 +46,7 @@ const (
 	adminPortFlag   = "admin-port"
 	formConfirmFlag = "form-confirm"
 	confirmURLFlag  = "confirm-url"
+	csamCapFlag     = "csam-report-daily-cap"
 )
 
 // adminHost is where the admin listener binds, and the whole of its access
@@ -85,6 +86,13 @@ func RegisterGRPCFlags(f []cli.Flag) []cli.Flag {
 			Value:  "https://webtor.io/support/confirm",
 			EnvVar: "CONFIRM_URL",
 		},
+		// Uint: a negative value fails the start.
+		cli.UintFlag{
+			Name:   csamCapFlag,
+			Usage:  "most CSAM reports the public port bans in 24 hours; past it they are mailed to support only, 0 never bans them",
+			Value:  50,
+			EnvVar: "CSAM_REPORT_DAILY_CAP",
+		},
 	)
 }
 
@@ -100,7 +108,8 @@ const gracefulStopTimeout = 15 * time.Second
 // immediate ban beats an exemption, an exemption lifts a ban.
 //
 // With formConfirm, the public one holds form notices that would ban until
-// their reporter confirms them (Confirm, on both listeners).
+// their reporter confirms them (Confirm, on both listeners). csamCap bounds
+// the CSAM reports it bans in a day (0: none); the admin one has no cap.
 type GRPC struct {
 	pb.UnimplementedAbuseStoreServer
 	host        string
@@ -108,6 +117,7 @@ type GRPC struct {
 	admin       bool
 	formConfirm bool
 	confirmURL  string
+	csamCap     uint
 	ln          net.Listener
 	store       *Store
 	mailer      *Mailer
@@ -122,6 +132,7 @@ func NewGRPC(c *cli.Context, s *Store, mr *Mailer) *GRPC {
 		port:        c.Int(grpcPortFlag),
 		formConfirm: c.Bool(formConfirmFlag),
 		confirmURL:  c.String(confirmURLFlag),
+		csamCap:     c.Uint(csamCapFlag),
 		policy:      NewPolicy(c),
 		store:       s,
 		mailer:      mr,
@@ -181,8 +192,9 @@ func (s *GRPC) Push(ctx context.Context, in *pb.PushRequest) (*pb.PushReply, err
 	// weight: no infohash to key the stoplist on, no fingerprint to catch
 	// re-uploads — and it used to be worse than useless, because a row with
 	// no infohash could not be cached at all and took the whole sync down
-	// with it.
-	if bans(in.GetCause()) && infohash == "" && len(in.GetFingerprint()) != fingerprintSize {
+	// with it. A CSAM report naming neither is still mailed to support.
+	csamReport := in.GetCause() == pb.PushRequest_CSAM_REPORT
+	if bans(in.GetCause()) && !csamReport && infohash == "" && len(in.GetFingerprint()) != fingerprintSize {
 		return nil, status.Error(codes.InvalidArgument, "illegal content report needs an infohash or a content fingerprint")
 	}
 	fingerprint := in.GetFingerprint()
@@ -221,24 +233,30 @@ func (s *GRPC) Push(ctx context.Context, in *pb.PushRequest) (*pb.PushReply, err
 		GoodFaith:    in.GetGoodFaith(),
 		Authorized:   in.GetAuthorized(),
 	}
-	if !bans(in.GetCause()) {
-		if in.GetKind() != pb.Kind_KIND_UNSPECIFIED || in.GetRiskClass() != "" {
-			return nil, status.Error(codes.InvalidArgument, "a kind is a kind of ban, and this cause bans nothing")
+	if bans(in.GetCause()) {
+		if err := s.prepareKind(a, in, hashes); err != nil {
+			return nil, err
 		}
+	} else if in.GetKind() != pb.Kind_KIND_UNSPECIFIED || in.GetRiskClass() != "" {
+		return nil, status.Error(codes.InvalidArgument, "a kind is a kind of ban, and this cause bans nothing")
+	}
+	var notBlocked string
+	if csamReport {
+		notBlocked = s.csamReportNotBlocked(ctx, a)
+	}
+	if !bans(in.GetCause()) || notBlocked != "" {
 		s.store.RecordReport(ctx, a.Cause, a.Source, s.portName(), len(named(hashes)))
-		n := &Notice{Abuse: a}
+		n := &Notice{Abuse: a, NotBlocked: notBlocked}
 		for _, h := range hashes {
 			n.Hashes = append(n.Hashes, NoticeHash{Infohash: h})
 		}
 		s.notify(n)
 		return &pb.PushReply{}, nil
 	}
-	if err := s.prepareKind(a, in, hashes); err != nil {
-		return nil, err
-	}
 	// Only the public listener has formConfirm (NewGRPC): the automated
-	// intake (MAIL) and the admin port ban as before.
-	if s.formConfirm && in.GetSource() == pb.PushRequest_FORM {
+	// intake (MAIL) and the admin port ban as before. A CSAM report is never
+	// held: access closes at once, and its purge waits for review instead.
+	if s.formConfirm && in.GetSource() == pb.PushRequest_FORM && !csamReport {
 		return s.askConfirmation(ctx, a, hashes)
 	}
 	// The block is immediate; the purge waits out the delay unless the caller
@@ -336,10 +354,38 @@ func inferKind(a *m.Abuse) {
 }
 
 // bans reports whether a notice of cause c blocks what it names. The others
-// are mailed only, CSAM_REPORT included: a report of it is for a person to
-// look at, and the bans go through the admin port.
+// are mailed only. A CSAM report bans unverified (KIND_CSAM_REPORT), except
+// as csamReportNotBlocked says.
 func bans(c pb.PushRequest_Cause) bool {
-	return c == pb.PushRequest_ILLEGAL_CONTENT || c == pb.PushRequest_INTIMATE_IMAGE
+	return c == pb.PushRequest_ILLEGAL_CONTENT || c == pb.PushRequest_INTIMATE_IMAGE || c == pb.PushRequest_CSAM_REPORT
+}
+
+// csamReportNotBlocked says why a CSAM report (a, as prepareKind left it) is
+// mailed to support only, as before such reports banned, or "" when it bans:
+// it names nothing to block, or on the public port the daily cap is reached
+// (cap 0: always), or the count failed. The admin port has no cap.
+//
+// ponytail: counted before the ban and outside its transaction, so racing
+// reports, and the hashes of one notice, can pass the cap by a few; a lock
+// over the count and the bans would close it.
+func (s *GRPC) csamReportNotBlocked(ctx context.Context, a *m.Abuse) string {
+	if a.Infohash == "" && len(a.Fingerprint) == 0 {
+		return "it names no infohash or fingerprint to block"
+	}
+	if s.admin {
+		return ""
+	}
+	l := log.WithField("notice_id", a.NoticeID).WithField("cap", s.csamCap)
+	n, err := s.store.csamReportBans(ctx)
+	if err != nil {
+		l.WithError(err).Error("CSAM report mailed only: failed to count the day's bans")
+		return "the day's automatic bans of CSAM reports could not be counted"
+	}
+	if n >= int(s.csamCap) {
+		l.WithField("bans", n).Warn("CSAM report mailed only: over the daily cap of automatic bans")
+		return fmt.Sprintf("over the daily cap of %d automatic bans of CSAM reports", s.csamCap)
+	}
+	return ""
 }
 
 // ban stores a banning notice, hash by hash, and returns it for the letters;
